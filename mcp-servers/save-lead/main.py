@@ -1,7 +1,6 @@
 import os
 import re
 import logging
-import datetime
 import json
 import contextlib
 import httpx
@@ -102,63 +101,42 @@ def is_valid_contact(contact: str) -> bool:
         
     return False
 
-# 3. Resend email helper
+# 3. Delivery: the optigenia.cc website contact endpoint (it emails the owner's inbox)
+DEFAULT_CONTACT_FORM_URL = "https://optigenia.cc/api/contact"
+
+
+def build_contact_form_payload(lead: SaveLeadInput) -> dict:
+    """Map a lead onto the website contact form fields (fullName, contact, challenge)."""
+    details = [
+        ("Business", lead.business_name),
+        ("Industry", lead.industry),
+        ("Wants", lead.want),
+        ("Language", lead.language),
+        ("Summary", lead.transcript_summary),
+    ]
+    challenge = "Lead from the optigenia.cc demo bot. " + " | ".join(f"{k}: {v}" for k, v in details if v)
+    return {
+        "fullName": f"[Bot Lead] {lead.name or lead.business_name or lead.industry}"[:80],
+        "contact": lead.contact,
+        "challenge": challenge[:1000],
+    }
+
+
 async def send_lead_email(lead: SaveLeadInput) -> bool:
-    resend_api_key = os.getenv("RESEND_API_KEY")
-    to_email = os.getenv("CONTACT_TO_EMAIL")
-    from_email = os.getenv("CONTACT_FROM_EMAIL")
-
-    if not resend_api_key or not to_email or not from_email:
-        logger.error(
-            "Missing Resend email configuration! "
-            f"RESEND_API_KEY set={bool(resend_api_key)}, "
-            f"CONTACT_TO_EMAIL set={bool(to_email)}, "
-            f"CONTACT_FROM_EMAIL set={bool(from_email)}"
-        )
-        return False
-
-    url = "https://api.resend.com/emails"
-    headers = {
-        "Authorization": f"Bearer {resend_api_key}",
-        "Content-Type": "application/json"
-    }
-
-    # Subject line logic: [Bot Lead] <business_name or industry>
-    subject_subject = lead.business_name if lead.business_name else lead.industry
-    subject = f"[Bot Lead] {subject_subject}"
-
-    captured_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    body_text = f"""New lead from the optigenia.cc demo bot.
-
-Name:        {lead.name or "—"}
-Business:    {lead.business_name or "—"}
-Industry:    {lead.industry}
-Contact:     {lead.contact}
-Wants:       {lead.want or "—"}
-Language:    {lead.language}
-Summary:     {lead.transcript_summary or "—"}
-Captured:    {captured_time}"""
-
-    payload = {
-        "from": from_email,
-        "to": [to_email],
-        "subject": subject,
-        "text": body_text
-    }
+    url = os.getenv("CONTACT_FORM_URL", DEFAULT_CONTACT_FORM_URL)
+    payload = build_contact_form_payload(lead)
 
     async with httpx.AsyncClient() as client:
         # Retry logic: try once, then retry once if it fails
         for attempt in range(2):
             try:
-                response = await client.post(url, json=payload, headers=headers, timeout=10.0)
-                logger.info(f"Resend HTTP API POST attempt {attempt+1} response: status={response.status_code} body={response.text}")
-                if response.status_code in (200, 201, 202):
+                response = await client.post(url, json=payload, timeout=10.0)
+                logger.info(f"Contact form POST attempt {attempt+1} response: status={response.status_code} body={response.text}")
+                if response.status_code == 200:
                     return True
-                else:
-                    logger.warning(f"Resend returned non-2xx response: {response.status_code} {response.text}")
-            except Exception as e:
-                logger.exception(f"Exception calling Resend API on attempt {attempt+1}")
+                logger.warning(f"Contact form returned non-200 response: {response.status_code} {response.text}")
+            except Exception:
+                logger.exception(f"Exception calling contact form on attempt {attempt+1}")
         return False
 
 # 4. MCP Server Initialization

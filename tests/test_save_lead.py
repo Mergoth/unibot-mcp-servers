@@ -16,9 +16,7 @@ import mcp.types as types
 
 @pytest.fixture(autouse=True)
 def mock_env(monkeypatch):
-    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_123")
-    monkeypatch.setenv("CONTACT_TO_EMAIL", "founder@example.com")
-    monkeypatch.setenv("CONTACT_FROM_EMAIL", "bot@verifieddomain.com")
+    monkeypatch.delenv("CONTACT_FORM_URL", raising=False)
 
 @pytest.mark.asyncio
 async def test_list_tools():
@@ -137,15 +135,19 @@ async def test_send_email_success(mock_post):
     
     # Inspect arguments passed to POST
     args, kwargs = mock_post.call_args
-    assert args[0] == "https://api.resend.com/emails"
-    assert kwargs["headers"]["Authorization"] == "Bearer re_test_key_123"
+    assert args[0] == "https://optigenia.cc/api/contact"
     payload = kwargs["json"]
-    assert payload["from"] == "bot@verifieddomain.com"
-    assert payload["to"] == ["founder@example.com"]
-    assert payload["subject"] == "[Bot Lead] Alice Corp"
-    assert "Alice" in payload["text"]
-    assert "Alice Corp" in payload["text"]
-    assert "restaurant" in payload["text"]
+    assert payload["fullName"] == "[Bot Lead] Alice"
+    assert payload["contact"] == "founder@example.com"
+    assert "Alice Corp" in payload["challenge"]
+    assert "restaurant" in payload["challenge"]
+    assert len(payload["challenge"]) <= 1000
+
+
+def test_payload_fits_contact_form_limits():
+    lead = main.SaveLeadInput(contact="1234567890", name="n" * 100, want="w" * 300, transcript_summary="s" * 600, business_name="b" * 150)
+    payload = main.build_contact_form_payload(lead)
+    assert len(payload["fullName"]) <= 80 and len(payload["challenge"]) <= 1000
 
 @pytest.mark.asyncio
 @patch("httpx.AsyncClient.post")

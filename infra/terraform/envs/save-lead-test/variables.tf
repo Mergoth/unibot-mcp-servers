@@ -49,21 +49,3 @@ variable "cloudrun_max_instances" {
   type        = number
   default     = 2
 }
-
-variable "contact_to_email" {
-  description = "Recipient email for lead notifications"
-  type        = string
-  default     = "founder@example.com"
-}
-
-variable "contact_from_email" {
-  description = "Sender email for lead notifications"
-  type        = string
-  default     = "bot@verifieddomain.com"
-}
-
-variable "resend_api_key_secret_name" {
-  description = "Secret Manager secret name for Resend API Key"
-  type        = string
-  default     = "unibot-test-resend-api-key"
-}

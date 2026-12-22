@@ -46,12 +46,4 @@ module "cloudrun" {
   
   allow_public_access   = true # MCP server relies on IAM auth or is public
 
-  env_vars = {
-    CONTACT_TO_EMAIL   = var.contact_to_email
-    CONTACT_FROM_EMAIL = var.contact_from_email
-  }
-
-  secret_env_vars = {
-    RESEND_API_KEY     = var.resend_api_key_secret_name
-  }
 }
