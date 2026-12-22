@@ -12,22 +12,34 @@ env:
 jobs:
   test:
     name: Unit Tests
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # setup-python on macOS hardcodes /Users/runner/hostedtoolcache (no write access
+      # on self-hosted); self-hosted runners use the Homebrew python + poetry on PATH.
       - name: Setup Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install poetry
+        if: runner.environment == 'github-hosted'
         uses: snok/install-poetry@v1
         with:
           version: 2.1.1
           virtualenvs-create: true
           virtualenvs-in-project: true
+
+      # Poetry's own venv is a newer Python and ignores the requested version when
+      # creating the project venv; pre-create .venv with the right interpreter.
+      - name: Create venv (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          python${{ env.PYTHON_VERSION }} -m venv .venv
+          poetry env use python${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
         run: poetry install --no-interaction
@@ -37,7 +49,7 @@ jobs:
 
   build-deploy-test:
     name: Build & Deploy to TEST (${{ matrix.service }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: test
     if: github.ref == 'refs/heads/development'
     environment: TEST
@@ -117,7 +129,7 @@ jobs:
 
   smoke-test-test:
     name: Smoke Tests (TEST) - ${{ matrix.service }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: build-deploy-test
     environment: TEST
     strategy:
@@ -131,17 +143,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # setup-python on macOS hardcodes /Users/runner/hostedtoolcache (no write access
+      # on self-hosted); self-hosted runners use the Homebrew python + poetry on PATH.
       - name: Setup Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install poetry
+        if: runner.environment == 'github-hosted'
         uses: snok/install-poetry@v1
         with:
           version: 2.1.1
           virtualenvs-create: true
           virtualenvs-in-project: true
+
+      - name: Create venv (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          python${{ env.PYTHON_VERSION }} -m venv .venv
+          poetry env use python${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
         run: poetry install --no-interaction
@@ -154,7 +176,7 @@ jobs:
 
   build-deploy-prod:
     name: Build & Deploy to PROD (${{ matrix.service }})
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: test
     if: github.ref == 'refs/heads/main'
     environment: PROD
@@ -236,7 +258,7 @@ jobs:
 
   smoke-test-prod:
     name: Smoke Tests (PROD) - ${{ matrix.service }}
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: build-deploy-prod
     environment: PROD
     strategy:
@@ -250,17 +272,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # setup-python on macOS hardcodes /Users/runner/hostedtoolcache (no write access
+      # on self-hosted); self-hosted runners use the Homebrew python + poetry on PATH.
       - name: Setup Python
+        if: runner.environment == 'github-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install poetry
+        if: runner.environment == 'github-hosted'
         uses: snok/install-poetry@v1
         with:
           version: 2.1.1
           virtualenvs-create: true
           virtualenvs-in-project: true
+
+      - name: Create venv (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          python${{ env.PYTHON_VERSION }} -m venv .venv
+          poetry env use python${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
         run: poetry install --no-interaction
