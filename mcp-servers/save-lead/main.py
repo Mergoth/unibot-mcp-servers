@@ -17,6 +17,29 @@ import mcp.types as types
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("unibot-save-lead-server")
 
+# Sanitiser for untrusted visitor text (injected by anyone typing in the public chat).
+# Output is plain text: no markup/script, no control chars (blocks email header
+# injection via subject), length-capped. Kept in sync with unibot utils/text_sanitizer.py.
+_SCRIPT_BLOCK = re.compile(r"<\s*(script|style)\b.*?<\s*/\s*\1\s*>", re.IGNORECASE | re.DOTALL)
+_TAG = re.compile(r"</?[a-zA-Z!][^>]*>?")
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_JS_URL = re.compile(r"(?i)\b(?:javascript|vbscript|data)\s*:")
+MAX_LEN = {"name": 100, "business_name": 150, "contact": 100, "want": 300, "transcript_summary": 600}
+
+
+def sanitize_text(value: Any, max_len: int = 500) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    for _ in range(5):
+        stripped = _JS_URL.sub("", _TAG.sub("", _SCRIPT_BLOCK.sub("", text)))
+        if stripped == text:
+            break
+        text = stripped
+    text = re.sub(r"\s+", " ", _CONTROL.sub("", text))
+    return text.strip()[:max_len].strip()
+
+
 # 1. Pydantic validation/coercion model
 class SaveLeadInput(BaseModel):
     name: str = ""
@@ -33,13 +56,9 @@ class SaveLeadInput(BaseModel):
         if not isinstance(data, dict):
             return data
         
-        # Clean string inputs (strip whitespace and convert None to empty string)
+        # Sanitise string inputs (strip markup/script/control chars, cap length)
         for field in ["name", "business_name", "contact", "want", "transcript_summary"]:
-            val = data.get(field)
-            if val is None:
-                data[field] = ""
-            elif isinstance(val, str):
-                data[field] = val.strip()
+            data[field] = sanitize_text(data.get(field), MAX_LEN[field])
 
         # Validate industry (no silent coercion)
         industry = data.get("industry")
@@ -63,7 +82,7 @@ def is_valid_contact(contact: str) -> bool:
         return False
         
     # Check basic email pattern: something@something.tld
-    email_regex = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+    email_regex = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
     if email_regex.match(contact):
         return True
         
@@ -206,6 +225,8 @@ async def call_tool(
 
     # 1. Check if contact field is missing or invalid
     contact = arguments.get("contact")
+    if isinstance(contact, str):
+        contact = sanitize_text(contact, MAX_LEN["contact"])
     if not isinstance(contact, str) or not is_valid_contact(contact):
         logger.info(f"Invalid or missing contact input: {contact}")
         return [

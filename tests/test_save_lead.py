@@ -188,3 +188,45 @@ async def test_send_email_absolute_failure(mock_post):
     success = await main.send_lead_email(lead)
     assert success is False
     assert mock_post.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_sanitises_html_script_and_control_chars_before_email():
+    """Stored-XSS / header-injection payloads from the public chat are stripped (#242)."""
+    sent = {}
+
+    async def fake_send(lead):
+        sent["lead"] = lead
+        return True
+
+    with patch.object(main, "send_lead_email", fake_send):
+        result = await main.handle_call_tool("save_lead", {
+            "name": "<b>Andrey</b>",
+            "business_name": "Rogа\r\nBcc: evil@x.com",
+            "contact": "andrey@example.com",
+            "want": "shop <img src=x onerror=alert(1)>support",
+            "transcript_summary": 'Interested. <script type="text/javascript">alert("x");</script>',
+        })
+    assert json.loads(result[0].text)["status"] == "ok"
+    lead = sent["lead"]
+    assert lead.name == "Andrey"
+    assert "\n" not in lead.business_name and "\r" not in lead.business_name
+    assert lead.want == "shop support"
+    assert "<" not in lead.transcript_summary and "alert" not in lead.transcript_summary
+
+
+@pytest.mark.asyncio
+async def test_length_limits_and_markup_in_contact_rejected():
+    sent = {}
+
+    async def fake_send(lead):
+        sent["lead"] = lead
+        return True
+
+    with patch.object(main, "send_lead_email", fake_send):
+        await main.handle_call_tool("save_lead", {"contact": "a@b.co", "want": "x" * 5000, "transcript_summary": "y" * 5000})
+        assert len(sent["lead"].want) <= 300 and len(sent["lead"].transcript_summary) <= 600
+        sent.clear()
+        bad = await main.handle_call_tool("save_lead", {"contact": "<script>alert(1)</script>@x.co"})
+    assert json.loads(bad[0].text)["status"] == "needs_contact"
+    assert "lead" not in sent
