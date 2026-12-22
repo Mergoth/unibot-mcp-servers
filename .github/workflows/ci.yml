@@ -97,7 +97,7 @@ jobs:
           IMAGE_URI="gcr.io/${{ env.GCP_PROJECT }}/${{ matrix.app_name }}:${IMAGE_TAG}"
 
           echo "Building ${IMAGE_URI}..."
-          docker build -t ${IMAGE_URI} -f ${{ matrix.service_path }}/Dockerfile ${{ matrix.build_context }}
+          docker build --platform linux/amd64 -t ${IMAGE_URI} -f ${{ matrix.service_path }}/Dockerfile ${{ matrix.build_context }}
           docker push ${IMAGE_URI}
 
           echo "image_uri=${IMAGE_URI}" >> $GITHUB_OUTPUT
@@ -225,7 +225,7 @@ jobs:
           LATEST_URI="gcr.io/${{ env.GCP_PROJECT }}/${{ matrix.app_name }}:latest"
 
           echo "Building ${IMAGE_URI}..."
-          docker build -t ${IMAGE_URI} -t ${LATEST_URI} -f ${{ matrix.service_path }}/Dockerfile ${{ matrix.build_context }}
+          docker build --platform linux/amd64 -t ${IMAGE_URI} -t ${LATEST_URI} -f ${{ matrix.service_path }}/Dockerfile ${{ matrix.build_context }}
           docker push ${IMAGE_URI}
           docker push ${LATEST_URI}
 
