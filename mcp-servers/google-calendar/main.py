@@ -220,15 +220,17 @@ def get_available_slots(date_from: str = "", date_to: str = "") -> dict:
 @mcp.tool
 def book_slot(date: str, time: str, name: str, contact: str, notes: str = "") -> dict:
     """Book one free slot after the visitor confirmed date, time, timezone, name and contact (email or phone).
-    date YYYY-MM-DD and time HH:MM exactly as listed by get_available_slots. Keep the returned booking_id:
-    it is the only way to reschedule or cancel. Only say it is booked if status is 'booked'.
+    date YYYY-MM-DD and time HH:MM exactly as listed by get_available_slots. Only say it is booked if status is 'booked'.
+    Give the visitor the returned booking_id as their booking reference: it is the only way to reschedule
+    or cancel, and chat history keeps only your text. To change a booking use reschedule_booking, never book again.
     If status is 'slot_taken', offer the returned alternatives."""
     return _booker.get().book(date, time, name, contact, notes)
 
 
 @mcp.tool
 def reschedule_booking(booking_id: str, date: str, time: str) -> dict:
-    """Move a booking made in this conversation to another free slot (same format as book_slot)."""
+    """Move a booking made in this conversation to another free slot (same format as book_slot).
+    booking_id is the booking reference given to the visitor when it was booked."""
     return _booker.get().reschedule(booking_id, date, time)
 
 

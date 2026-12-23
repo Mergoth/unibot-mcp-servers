@@ -25,6 +25,7 @@ from typing import Any, Callable, Mapping, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MARKER = "unibot_booking"
+CONTACT_KEY = "unibot_contact"
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MAX_RANGE_DAYS = 14
 UTC = timezone.utc
@@ -219,10 +220,16 @@ def fmt_slot_day(cfg: Config, d: date, starts: list[datetime]) -> dict:
 # --------------------------------------------------------------------------- ids
 
 def make_event_id(secret: bytes, calendar_id: str, start: datetime, name: str, contact: str) -> str:
-    """Deterministic, unguessable Google event id (base32hex, lowercase, 26 chars)."""
+    """Deterministic, unguessable Google event id (base32hex, lowercase, 16 chars = 80 bits).
+    Short on purpose: the agent shows it to the visitor as their booking reference."""
     msg = "|".join([calendar_id, start.astimezone(UTC).isoformat(), name.lower(), contact.lower()]).encode()
     digest = hmac.new(secret, msg, hashlib.sha256).digest()
-    return base64.b32hexencode(digest).decode().lower().rstrip("=")[:26]
+    return base64.b32hexencode(digest).decode().lower().rstrip("=")[:16]
+
+
+def contact_hash(secret: bytes, calendar_id: str, contact: str) -> str:
+    """Stored instead of the raw contact so we can find 'this contact already has a booking' via a Google filter."""
+    return hmac.new(secret, f"contact|{calendar_id}|{contact.lower()}".encode(), hashlib.sha256).hexdigest()[:24]
 
 
 # --------------------------------------------------------------------------- Google I/O
@@ -271,6 +278,13 @@ class GoogleCalendar:
             token = res.get("nextPageToken")
             if not token:
                 return out
+
+    def upcoming_for_contact(self, chash: str, tmin: datetime) -> list[str]:
+        """Ids of future, non-cancelled bookings made with this contact (matched on the private hash)."""
+        res = self._run(self.svc.events().list(
+            calendarId=self.cid, timeMin=tmin.isoformat(), singleEvents=True, showDeleted=False, maxResults=50,
+            privateExtendedProperty=f"{CONTACT_KEY}={chash}", fields="items(id,status)"))
+        return [e["id"] for e in res.get("items", []) if e.get("status") != "cancelled"]
 
     def get(self, event_id: str) -> dict:
         return self._run(self.svc.events().get(calendarId=self.cid, eventId=event_id))
@@ -381,6 +395,7 @@ class Booker:
             return _err(str(e), "invalid")
         end = start + timedelta(minutes=self.cfg.slot_minutes)
         eid = make_event_id(self.secret, self.cfg.calendar_id, start, name, contact)
+        chash = contact_hash(self.secret, self.cfg.calendar_id, contact)
 
         existing = None
         try:
@@ -393,6 +408,13 @@ class Booker:
             return self._view(existing, "booked")  # retry of an already-made booking
 
         try:
+            if any(i != eid for i in self.cal.upcoming_for_contact(chash, self.clock())):
+                # One active booking per contact: stops slot hoarding and "book again" instead of "reschedule".
+                # The id is NOT returned (anyone can type someone's email); the visitor's own reference is needed.
+                return {"status": "already_booked", "booked": False,
+                        "message": "This contact already has an upcoming booking. To change the time use reschedule_booking, "
+                                   "to cancel use cancel_booking, with the booking reference given when it was made "
+                                   "(ask the visitor for it if you do not have it). Do not book again."}
             d = start.astimezone(self.cfg.tz).date()
             lo, hi = day_window(self.cfg, d)
             grid = start in grid_slots(self.cfg, d)
@@ -408,7 +430,7 @@ class Booker:
                                f"Name: {name}\nContact: {contact}" + (f"\nVisitor notes: {notes}" if notes else ""),
                 "start": {"dateTime": start.isoformat(), "timeZone": self.cfg.tz_name},
                 "end": {"dateTime": end.isoformat(), "timeZone": self.cfg.tz_name},
-                "extendedProperties": {"private": {MARKER: "1"}},
+                "extendedProperties": {"private": {MARKER: "1", CONTACT_KEY: chash}},
                 "reminders": {"useDefault": True},
             }
             try:

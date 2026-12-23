@@ -46,6 +46,11 @@ class FakeCalendar:
                 out.append(b.Busy(e["id"], s, en, datetime.fromisoformat(e["created"])))
         return out
 
+    def upcoming_for_contact(self, chash, tmin):
+        self._guard()
+        return [e["id"] for e in self.events.values() if e["status"] != "cancelled"
+                and e.get("extendedProperties", {}).get("private", {}).get(b.CONTACT_KEY) == chash]
+
     def get(self, eid):
         self._guard()
         if eid not in self.events:
@@ -200,7 +205,8 @@ def test_book_creates_plain_event_without_attendees(cal):
     r = booker(cal).book("2026-03-23", "10:00", "  <b>Ana</b> <script>alert(1)</script>", "ana@example.com", "<img src=x onerror=1>hi & bye")
     assert r["status"] == "booked" and r["booked"] and r["time"] == "10:00" and r["timezone"] == "Europe/Madrid"
     ev = cal.events[r["booking_id"]]
-    assert "attendees" not in ev and ev["extendedProperties"]["private"] == {b.MARKER: "1"}
+    assert "attendees" not in ev and ev["extendedProperties"]["private"][b.MARKER] == "1"
+    assert "ana@example.com" not in str(ev["extendedProperties"])  # only a hash of the contact is kept as metadata
     assert ev["summary"] == "Consultation: Ana"
     assert "<" not in ev["description"] and ">" not in ev["description"] and "alert" not in ev["description"]
     assert "ana@example.com" in ev["description"]
@@ -230,6 +236,18 @@ def test_retry_is_idempotent(cal):
     assert len(cal.events) == 1
 
 
+def test_one_active_booking_per_contact_and_id_not_leaked(cal):
+    bk = booker(cal)
+    first = bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")
+    again = bk.book("2026-03-24", "10:00", "Ana", "Ana@example.com")  # model "rescheduled" by booking again
+    assert again["status"] == "already_booked" and not again["booked"]
+    assert first["booking_id"] not in str(again) and "2026" not in str(again)  # nothing about the other booking leaks
+    assert len([e for e in cal.events.values() if e["status"] != "cancelled"]) == 1
+    # after cancelling, the same contact can book again
+    assert bk.cancel(first["booking_id"])["cancelled"]
+    assert bk.book("2026-03-24", "10:00", "Ana", "ana@example.com")["status"] == "booked"
+
+
 def test_second_visitor_same_slot_is_offered_alternatives(cal):
     bk = booker(cal)
     bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")
@@ -242,7 +260,7 @@ def test_adjacent_slot_blocked_by_buffer(cal):
     bk = booker(cal)
     bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")
     assert bk.book("2026-03-23", "10:30", "Luis", "luis@example.com")["status"] == "slot_taken"
-    assert bk.book("2026-03-23", "11:00", "Luis", "luis@example.com")["status"] == "booked"
+    assert bk.book("2026-03-23", "11:00", "Marta", "marta@example.com")["status"] == "booked"
 
 
 def test_race_only_one_visitor_wins(cal):
@@ -317,7 +335,7 @@ def test_booking_ids_are_unguessable_and_per_visitor(cal):
     assert a == b.make_event_id(b"k1", "c", local("2026-03-23", "10:00"), "ana", "a@x.com")
     assert a != b.make_event_id(b"k2", "c", local("2026-03-23", "10:00"), "ana", "a@x.com")
     assert a != b.make_event_id(b"k1", "c", local("2026-03-23", "10:00"), "ana", "other@x.com")
-    assert len(a) == 26 and set(a) <= set("0123456789abcdefghijklmnopqrstuv")
+    assert len(a) == 16 and set(a) <= set("0123456789abcdefghijklmnopqrstuv")
 
 
 # ---- honest failures ----

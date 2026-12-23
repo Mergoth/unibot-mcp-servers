@@ -104,6 +104,10 @@ async def test_booking_lifecycle_on_live_calendar(url, gcal):
             again = await _call(c, "book_slot", date=day, time=at, name="SMOKE TEST", contact="smoke@example.com")
             assert again["booking_id"] == bid
 
+            # booking again with the same contact is refused (use reschedule instead) and leaks nothing
+            dup = await _call(c, "book_slot", date=day, time=[t for t in times if t != at][-1], name="SMOKE TEST", contact="smoke@example.com")
+            assert dup["status"] == "already_booked" and bid not in json.dumps(dup)
+
             # a different visitor asking for the same slot is turned down and offered others
             other = await _call(c, "book_slot", date=day, time=at, name="SMOKE TWO", contact="two@example.com")
             assert other["status"] == "slot_taken" and other["alternatives"]
@@ -114,7 +118,7 @@ async def test_booking_lifecycle_on_live_calendar(url, gcal):
             assert at not in (after["days"][0]["times"] if after["days"] else [])
 
             # guessing ids does not work
-            assert (await _call(c, "cancel_booking", booking_id="a" * 26))["status"] == "not_found"
+            assert (await _call(c, "cancel_booking", booking_id="a" * 16))["status"] == "not_found"
 
             # reschedule to another free time, then cancel
             new_at = [t for t in times if t != at and abs(int(t[:2]) - int(at[:2])) >= 2][0]
