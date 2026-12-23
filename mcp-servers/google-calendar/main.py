@@ -34,15 +34,17 @@ _METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service
 _bundle_cache: dict = {"at": 0.0, "data": {}}
 
 
-def _load_bundle_secret(key: str) -> Optional[str]:
+def _load_bundle_secret(key: str, refresh: bool = False) -> Optional[str]:
     """Env var first, then the shared unibot-{env}-secrets bundle in Secret Manager (Cloud Run SA).
-    The bundle is cached 5 minutes, so rotating keys needs no redeploy."""
+    The bundle is cached 5 minutes, so rotating keys needs no redeploy. refresh=True re-reads it now
+    (at most once every 10 s)."""
     if os.getenv(key):
         return os.getenv(key)
     project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
     if not project or not env:
         return None
-    if time.time() - _bundle_cache["at"] > 300 or key not in _bundle_cache["data"]:
+    age = time.time() - _bundle_cache["at"]
+    if age > 300 or key not in _bundle_cache["data"] or (refresh and age > 10):
         name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
         try:
             tok = httpx.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
@@ -58,13 +60,16 @@ def _load_bundle_secret(key: str) -> Optional[str]:
 
 
 def _check_api_key(headers) -> None:
-    """Booking mode needs a per-client key: calendar ids alone are guessable (a primary calendar id is an email)."""
-    allowed = [k.strip() for k in (_load_bundle_secret("GOOGLE_CALENDAR_MCP_API_KEYS") or "").split(",") if k.strip()]
-    if not allowed:
-        raise Exception("Server is not configured for booking (no GOOGLE_CALENDAR_MCP_API_KEYS).")
+    """Every call needs a per-client key: calendar ids alone are guessable (a primary calendar id is an email).
+    A key added to the bundle a moment ago works at once: an unknown key triggers one (rate-limited) re-read."""
     given = headers.get("x-api-key", "")
-    if not any(hmac.compare_digest(given, k) for k in allowed):
-        raise Exception("Unauthorized: missing or invalid X-Api-Key.")
+    for refresh in (False, True):
+        allowed = [k.strip() for k in (_load_bundle_secret("GOOGLE_CALENDAR_MCP_API_KEYS", refresh=refresh) or "").split(",") if k.strip()]
+        if not allowed:
+            raise Exception("Server is not configured for booking (no GOOGLE_CALENDAR_MCP_API_KEYS).")
+        if given and any(hmac.compare_digest(given, k) for k in allowed):
+            return
+    raise Exception("Unauthorized: missing or invalid X-Api-Key.")
 
 
 def _server_credentials():

@@ -34,3 +34,11 @@ def test_api_key_is_mandatory_and_fail_closed(monkeypatch):
     for bad in ({}, {"x-api-key": ""}, {"x-api-key": "nope"}):
         with pytest.raises(Exception, match="X-Api-Key"):
             main._check_api_key(bad)
+
+
+def test_new_key_works_at_once_via_bundle_refresh(monkeypatch):
+    """A key added to the bundle a moment ago is accepted: an unknown key triggers one re-read before rejecting."""
+    monkeypatch.setattr(main, "_load_bundle_secret", lambda key, refresh=False: "new-key,old-key" if refresh else "old-key")
+    main._check_api_key({"x-api-key": "new-key"})
+    with pytest.raises(Exception, match="X-Api-Key"):
+        main._check_api_key({"x-api-key": "never-added"})
