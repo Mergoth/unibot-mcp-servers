@@ -16,9 +16,10 @@ import mcp.types as types
 
 @pytest.fixture(autouse=True)
 def mock_env(monkeypatch):
-    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_123")
-    monkeypatch.setenv("CONTACT_TO_EMAIL", "founder@example.com")
-    monkeypatch.setenv("CONTACT_FROM_EMAIL", "bot@verifieddomain.com")
+    monkeypatch.setenv("RESEND_API_KEY", "re_test")
+    monkeypatch.setenv("CONTACT_TO_EMAIL", "consult@optigenia.cc")
+    monkeypatch.setenv("CONTACT_FROM_EMAIL", "no-reply@optigenia.cc")
+    monkeypatch.setattr(main, "_bundle_cache", None)
 
 @pytest.mark.asyncio
 async def test_list_tools():
@@ -138,14 +139,40 @@ async def test_send_email_success(mock_post):
     # Inspect arguments passed to POST
     args, kwargs = mock_post.call_args
     assert args[0] == "https://api.resend.com/emails"
-    assert kwargs["headers"]["Authorization"] == "Bearer re_test_key_123"
+    assert kwargs["headers"]["Authorization"] == "Bearer re_test"
     payload = kwargs["json"]
-    assert payload["from"] == "bot@verifieddomain.com"
-    assert payload["to"] == ["founder@example.com"]
-    assert payload["subject"] == "[Bot Lead] Alice Corp"
-    assert "Alice" in payload["text"]
-    assert "Alice Corp" in payload["text"]
-    assert "restaurant" in payload["text"]
+    assert payload["from"] == "no-reply@optigenia.cc"
+    assert payload["to"] == ["consult@optigenia.cc"]
+    assert payload["subject"] == "New Contact Form Submission from [Bot Lead] Alice"
+    html = payload["html"]
+    assert html.startswith("<h2>New Contact Form Submission</h2>")
+    assert "<strong>Name:</strong> [Bot Lead] Alice</p>" in html
+    assert "<strong>Contact (Email/Phone):</strong> founder@example.com</p>" in html
+    assert "Alice Corp" in html and "restaurant" in html
+    assert "<strong>Submitted:</strong>" in html
+
+
+def test_email_html_escapes_values():
+    lead = main.SaveLeadInput(contact="1234567890", name="a&b", want="x")
+    lead.want = "<img src=x onerror=alert(1)>"
+    html = main.build_email(lead, "f@x.cc", "t@x.cc")["html"]
+    assert "<img" not in html and "onerror" not in html
+
+
+@pytest.mark.asyncio
+@patch("httpx.AsyncClient.post")
+async def test_send_email_missing_config_fails_honestly(mock_post, monkeypatch):
+    monkeypatch.delenv("RESEND_API_KEY")
+    monkeypatch.delenv("GCP_PROJECT", raising=False)
+    assert await main.send_lead_email(main.SaveLeadInput(contact="1234567890")) is False
+    mock_post.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_secret_falls_back_to_bundle(monkeypatch):
+    monkeypatch.delenv("RESEND_API_KEY")
+    monkeypatch.setattr(main, "_bundle_cache", {"RESEND_API_KEY": "re_bundle"})
+    assert await main.get_secret("RESEND_API_KEY") == "re_bundle"
 
 @pytest.mark.asyncio
 @patch("httpx.AsyncClient.post")

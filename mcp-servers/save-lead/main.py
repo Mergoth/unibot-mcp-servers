@@ -1,10 +1,12 @@
 import os
 import re
 import logging
-import datetime
 import json
+import base64
 import contextlib
 import httpx
+import nh3
+from datetime import datetime, timezone
 from typing import Any, Optional
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field, model_validator
@@ -102,63 +104,93 @@ def is_valid_contact(contact: str) -> bool:
         
     return False
 
-# 3. Resend email helper
-async def send_lead_email(lead: SaveLeadInput) -> bool:
-    resend_api_key = os.getenv("RESEND_API_KEY")
-    to_email = os.getenv("CONTACT_TO_EMAIL")
-    from_email = os.getenv("CONTACT_FROM_EMAIL")
+# 3. Delivery: same Resend call the optigenia.cc site (consult-landing /api/contact) makes.
+RESEND_URL = "https://api.resend.com/emails"
+SECRET_KEYS = ("RESEND_API_KEY", "CONTACT_TO_EMAIL", "CONTACT_FROM_EMAIL")
+_METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+_bundle_cache: Optional[dict] = None
 
-    if not resend_api_key or not to_email or not from_email:
-        logger.error(
-            "Missing Resend email configuration! "
-            f"RESEND_API_KEY set={bool(resend_api_key)}, "
-            f"CONTACT_TO_EMAIL set={bool(to_email)}, "
-            f"CONTACT_FROM_EMAIL set={bool(from_email)}"
-        )
-        return False
 
-    url = "https://api.resend.com/emails"
-    headers = {
-        "Authorization": f"Bearer {resend_api_key}",
-        "Content-Type": "application/json"
-    }
+async def _load_bundle() -> dict:
+    """Read the shared unibot-{env}-secrets JSON bundle from Secret Manager (Cloud Run SA)."""
+    global _bundle_cache
+    if _bundle_cache is not None:
+        return _bundle_cache
+    project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
+    if not project or not env:
+        return {}
+    name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
+    try:
+        async with httpx.AsyncClient() as client:
+            tok = await client.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
+            tok.raise_for_status()
+            resp = await client.get(
+                f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{name}/versions/latest:access",
+                headers={"Authorization": f"Bearer {tok.json()['access_token']}"},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            _bundle_cache = json.loads(base64.b64decode(resp.json()["payload"]["data"]))
+    except Exception:
+        logger.exception("Could not read secrets bundle")
+        return {}
+    return _bundle_cache
 
-    # Subject line logic: [Bot Lead] <business_name or industry>
-    subject_subject = lead.business_name if lead.business_name else lead.industry
-    subject = f"[Bot Lead] {subject_subject}"
 
-    captured_time = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+async def get_secret(key: str) -> Optional[str]:
+    """Env var first, then the shared secrets bundle (same order as unibot services)."""
+    return os.getenv(key) or (await _load_bundle()).get(key)
 
-    body_text = f"""New lead from the optigenia.cc demo bot.
 
-Name:        {lead.name or "—"}
-Business:    {lead.business_name or "—"}
-Industry:    {lead.industry}
-Contact:     {lead.contact}
-Wants:       {lead.want or "—"}
-Language:    {lead.language}
-Summary:     {lead.transcript_summary or "—"}
-Captured:    {captured_time}"""
+def _esc(value: Any) -> str:
+    return nh3.clean(str(value or ""), tags=set())
 
-    payload = {
+
+def build_email(lead: SaveLeadInput, from_email: str, to_email: str) -> dict:
+    """Subject and html layout identical to the site's contact form mail, values escaped."""
+    name = lead.name or lead.business_name or lead.industry
+    details = [
+        ("Business", lead.business_name),
+        ("Industry", lead.industry),
+        ("Wants", lead.want),
+        ("Language", lead.language),
+        ("Summary", lead.transcript_summary),
+    ]
+    challenge = "<br>".join(f"{k}: {_esc(v)}" for k, v in details if v) or "Not provided"
+    full_name = f"[Bot Lead] {name}"
+    return {
         "from": from_email,
         "to": [to_email],
-        "subject": subject,
-        "text": body_text
+        "subject": f"New Contact Form Submission from {sanitize_text(full_name, 100)}",
+        "html": (
+            "<h2>New Contact Form Submission</h2>"
+            f"<p><strong>Name:</strong> {_esc(full_name)}</p>"
+            f"<p><strong>Contact (Email/Phone):</strong> {_esc(lead.contact)}</p>"
+            f"<p><strong>Biggest Challenge:</strong><br>{challenge}</p>"
+            f"<p><strong>Submitted:</strong> {datetime.now(timezone.utc).isoformat()}</p>"
+        ),
     }
+
+
+async def send_lead_email(lead: SaveLeadInput) -> bool:
+    api_key, to_email, from_email = [await get_secret(k) for k in SECRET_KEYS]
+    if not (api_key and to_email and from_email):
+        logger.error("Missing Resend configuration (RESEND_API_KEY / CONTACT_TO_EMAIL / CONTACT_FROM_EMAIL)")
+        return False
+    payload = build_email(lead, from_email, to_email)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     async with httpx.AsyncClient() as client:
         # Retry logic: try once, then retry once if it fails
         for attempt in range(2):
             try:
-                response = await client.post(url, json=payload, headers=headers, timeout=10.0)
-                logger.info(f"Resend HTTP API POST attempt {attempt+1} response: status={response.status_code} body={response.text}")
-                if response.status_code in (200, 201, 202):
+                response = await client.post(RESEND_URL, headers=headers, json=payload, timeout=10.0)
+                logger.info(f"Resend attempt {attempt+1} response: status={response.status_code}")
+                if response.status_code == 200:
                     return True
-                else:
-                    logger.warning(f"Resend returned non-2xx response: {response.status_code} {response.text}")
-            except Exception as e:
-                logger.exception(f"Exception calling Resend API on attempt {attempt+1}")
+                logger.warning(f"Resend returned non-200 response: {response.status_code} {response.text}")
+            except Exception:
+                logger.exception(f"Exception calling Resend on attempt {attempt+1}")
         return False
 
 # 4. MCP Server Initialization
