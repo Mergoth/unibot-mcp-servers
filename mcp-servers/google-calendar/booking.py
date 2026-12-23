@@ -6,9 +6,13 @@ with an in-memory fake calendar (see tests/test_booking.py).
 Design rules:
 - The model never sees or picks the calendar: it comes from per-agent config (HTTP headers).
 - Availability returns free times only. No titles, attendees or details of existing events.
-- A booking id is the Google event id, derived with a server-side HMAC: unguessable, and the
-  same visitor retrying the same request gets the same id (idempotent, no duplicates).
-- Only events carrying our private marker can be changed (visitors cannot touch owner events).
+- A booking id is the Google event id, derived with a server-side HMAC over the visitor identity
+  too: unguessable, and the same visitor retrying the same request gets the same id (idempotent).
+  Someone who types another person's name/email/phone gets a different id, so nothing leaks.
+- Only events carrying our private marker AND the caller's visitor hash can be changed. Anything
+  else answers exactly like "no such booking".
+- Caps (per visitor, and total upcoming) stop one visitor or a bot from filling the calendar. The
+  limit answers never mention other people or contacts.
 - Visitor text is sanitised to plain text. No attendees are added (service accounts cannot
   invite people without domain-wide delegation).
 """
@@ -25,7 +29,7 @@ from typing import Any, Callable, Mapping, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MARKER = "unibot_booking"
-CONTACT_KEY = "unibot_contact"
+VISITOR_KEY = "unibot_visitor"
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 MAX_RANGE_DAYS = 14
 UTC = timezone.utc
@@ -58,6 +62,8 @@ class Config:
     buffer_minutes: int = 15
     notice_hours: float = 12
     max_days_ahead: int = 60
+    max_per_visitor: int = 2
+    max_upcoming: int = 30
     title: str = "Consultation"
 
     @property
@@ -125,6 +131,8 @@ def parse_config(headers: Mapping[str, str]) -> Config:
         buffer_minutes=num("x-buffer-minutes", 15, int, 0, 240),
         notice_hours=num("x-min-notice-hours", 12, float, 0, 24 * 60),
         max_days_ahead=num("x-max-days-ahead", 60, int, 1, 365),
+        max_per_visitor=num("x-max-bookings-per-visitor", 2, int, 1, 20),
+        max_upcoming=num("x-max-upcoming-bookings", 30, int, 1, 500),
         title=sanitize_text(h.get("x-event-title") or "Consultation", 60) or "Consultation",
     )
 
@@ -219,17 +227,18 @@ def fmt_slot_day(cfg: Config, d: date, starts: list[datetime]) -> dict:
 
 # --------------------------------------------------------------------------- ids
 
-def make_event_id(secret: bytes, calendar_id: str, start: datetime, name: str, contact: str) -> str:
+def make_event_id(secret: bytes, calendar_id: str, start: datetime, name: str, contact: str, visitor: str) -> str:
     """Deterministic, unguessable Google event id (base32hex, lowercase, 16 chars = 80 bits).
-    Short on purpose: the agent shows it to the visitor as their booking reference."""
-    msg = "|".join([calendar_id, start.astimezone(UTC).isoformat(), name.lower(), contact.lower()]).encode()
+    Short on purpose: the agent shows it to the visitor as their booking reference. The visitor
+    identity is part of it, so another visitor repeating the same details gets a different id."""
+    msg = "|".join([calendar_id, start.astimezone(UTC).isoformat(), name.lower(), contact.lower(), visitor]).encode()
     digest = hmac.new(secret, msg, hashlib.sha256).digest()
     return base64.b32hexencode(digest).decode().lower().rstrip("=")[:16]
 
 
-def contact_hash(secret: bytes, calendar_id: str, contact: str) -> str:
-    """Stored instead of the raw contact so we can find 'this contact already has a booking' via a Google filter."""
-    return hmac.new(secret, f"contact|{calendar_id}|{contact.lower()}".encode(), hashlib.sha256).hexdigest()[:24]
+def visitor_hash(secret: bytes, calendar_id: str, visitor: str) -> str:
+    """Stored on the event instead of the raw visitor id: ties a booking to the visitor who made it."""
+    return hmac.new(secret, f"visitor|{calendar_id}|{visitor}".encode(), hashlib.sha256).hexdigest()[:24]
 
 
 # --------------------------------------------------------------------------- Google I/O
@@ -279,11 +288,11 @@ class GoogleCalendar:
             if not token:
                 return out
 
-    def upcoming_for_contact(self, chash: str, tmin: datetime) -> list[str]:
-        """Ids of future, non-cancelled bookings made with this contact (matched on the private hash)."""
+    def upcoming(self, key: str, value: str, tmin: datetime) -> list[str]:
+        """Ids of future, non-cancelled bookings of ours with private property key=value."""
         res = self._run(self.svc.events().list(
-            calendarId=self.cid, timeMin=tmin.isoformat(), singleEvents=True, showDeleted=False, maxResults=50,
-            privateExtendedProperty=f"{CONTACT_KEY}={chash}", fields="items(id,status)"))
+            calendarId=self.cid, timeMin=tmin.isoformat(), singleEvents=True, showDeleted=False, maxResults=250,
+            privateExtendedProperty=f"{key}={value}", fields="items(id,status)"))
         return [e["id"] for e in res.get("items", []) if e.get("status") != "cancelled"]
 
     def get(self, event_id: str) -> dict:
@@ -306,8 +315,11 @@ def _err(message: str, status: str = "error") -> dict:
 
 
 class Booker:
-    def __init__(self, cfg: Config, cal, secret: bytes, clock: Callable[[], datetime] = lambda: datetime.now(UTC)):
+    def __init__(self, cfg: Config, cal, secret: bytes, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+                 visitor: str = ""):
         self.cfg, self.cal, self.secret, self.clock = cfg, cal, secret, clock
+        self.visitor = visitor.strip()[:200]
+        self.vhash = visitor_hash(secret, cfg.calendar_id, self.visitor) if self.visitor else ""
 
     # -- helpers
     def _start(self, day: str, at: str) -> datetime:
@@ -338,7 +350,9 @@ class Booker:
         return out
 
     def _is_mine(self, ev: dict) -> bool:
-        return ev.get("extendedProperties", {}).get("private", {}).get(MARKER) == "1"
+        """Made through this server AND by this visitor."""
+        p = ev.get("extendedProperties", {}).get("private", {})
+        return p.get(MARKER) == "1" and bool(self.vhash) and hmac.compare_digest(p.get(VISITOR_KEY, ""), self.vhash)
 
     def _view(self, ev: dict, status: str) -> dict:
         s = _parse_dt(ev["start"]["dateTime"], self.cfg.tz).astimezone(self.cfg.tz)
@@ -383,7 +397,14 @@ class Booker:
                 "from": d0.isoformat(), "to": d1.isoformat(), "days": days,
                 "note": "Times are in the business timezone. Only free times are listed."}
 
+    def _no_visitor(self) -> Optional[dict]:
+        if self.vhash:
+            return None
+        return _err("NOT done: this chat has no visitor identity, so bookings are disabled. Tell the visitor to contact the team directly.")
+
     def book(self, day: str, at: str, name: str, contact: str, notes: str = "") -> dict:
+        if (bad := self._no_visitor()):
+            return bad
         name, contact, notes = sanitize_text(name, 100), sanitize_text(contact, 100), sanitize_text(notes, 300)
         if not name:
             return _err("Ask the visitor for their name before booking.", "invalid")
@@ -394,8 +415,7 @@ class Booker:
         except ValueError as e:
             return _err(str(e), "invalid")
         end = start + timedelta(minutes=self.cfg.slot_minutes)
-        eid = make_event_id(self.secret, self.cfg.calendar_id, start, name, contact)
-        chash = contact_hash(self.secret, self.cfg.calendar_id, contact)
+        eid = make_event_id(self.secret, self.cfg.calendar_id, start, name, contact, self.vhash)
 
         existing = None
         try:
@@ -408,13 +428,14 @@ class Booker:
             return self._view(existing, "booked")  # retry of an already-made booking
 
         try:
-            if any(i != eid for i in self.cal.upcoming_for_contact(chash, self.clock())):
-                # One active booking per contact: stops slot hoarding and "book again" instead of "reschedule".
-                # The id is NOT returned (anyone can type someone's email); the visitor's own reference is needed.
-                return {"status": "already_booked", "booked": False,
-                        "message": "This contact already has an upcoming booking. To change the time use reschedule_booking, "
-                                   "to cancel use cancel_booking, with the booking reference given when it was made "
-                                   "(ask the visitor for it if you do not have it). Do not book again."}
+            # Caps. Neither answer says anything about other people, their contacts or their bookings.
+            if len(self.cal.upcoming(MARKER, "1", self.clock())) >= self.cfg.max_upcoming:
+                return {"status": "limit_reached", "booked": False,
+                        "message": "Online booking is full right now. Do not retry. Offer to take the visitor's contact details for the team."}
+            if len(self.cal.upcoming(VISITOR_KEY, self.vhash, self.clock())) >= self.cfg.max_per_visitor:
+                return {"status": "limit_reached", "booked": False,
+                        "message": f"This visitor already has {self.cfg.max_per_visitor} upcoming bookings (the maximum). "
+                                   "To change one, use reschedule_booking or cancel_booking with its booking reference. Do not book again."}
             d = start.astimezone(self.cfg.tz).date()
             lo, hi = day_window(self.cfg, d)
             grid = start in grid_slots(self.cfg, d)
@@ -430,7 +451,7 @@ class Booker:
                                f"Name: {name}\nContact: {contact}" + (f"\nVisitor notes: {notes}" if notes else ""),
                 "start": {"dateTime": start.isoformat(), "timeZone": self.cfg.tz_name},
                 "end": {"dateTime": end.isoformat(), "timeZone": self.cfg.tz_name},
-                "extendedProperties": {"private": {MARKER: "1", CONTACT_KEY: chash}},
+                "extendedProperties": {"private": {MARKER: "1", VISITOR_KEY: self.vhash}},
                 "reminders": {"useDefault": True},
             }
             try:
@@ -451,12 +472,16 @@ class Booker:
             return _err(f"NOT confirmed: {e} Do not tell the visitor it is booked. Retrying with the same details is safe.")
 
     def _own(self, booking_id: str) -> dict:
+        if not self.vhash:
+            raise NotFound()
         ev = self.cal.get(sanitize_text(booking_id, 64))  # raises NotFound
         if not self._is_mine(ev) or ev.get("status") == "cancelled":
             raise NotFound()
         return ev
 
     def reschedule(self, booking_id: str, day: str, at: str) -> dict:
+        if (bad := self._no_visitor()):
+            return bad
         try:
             start = self._start(day, at)
             ev = self._own(booking_id)
@@ -486,6 +511,8 @@ class Booker:
             return _err(f"NOT changed: {e} The old booking is unchanged unless confirmed otherwise.")
 
     def cancel(self, booking_id: str) -> dict:
+        if (bad := self._no_visitor()):
+            return bad
         try:
             ev = self._own(booking_id)
             self.cal.delete(ev["id"])

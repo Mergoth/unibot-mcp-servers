@@ -18,53 +18,58 @@ Service account (one per environment, Cloud Run runtime identity of `google-cale
 
 Everything already in that calendar blocks those times. Visitors never see titles, attendees or details of existing events.
 
-## For us
+## For us (one command, about a minute)
 
-1. Put the calendar in the agent's MCP server settings in unibot (`config/seed_*.yaml` or the admin API). The model never sees these values:
+The agent side lives in the unibot repo (`Mergoth/vlaid-unibot`): `scripts/setup_calendar_agent.py`. It needs the `gcloud` CLI logged in with access to Firestore and Secret Manager, nothing else.
 
-   ```yaml
-   google-calendar:
-     transport: streamable_http
-     url: "https://google-calendar-mcp-<env>-....run.app/mcp"
-     credentials_helper: "gsm"
-     headers:
-       X-Api-Key: "gsm://CALENDAR_MCP_API_KEY"   # tenant-scoped secret, same value as in the server's GOOGLE_CALENDAR_MCP_API_KEYS
-       X-Calendar-Id: "<calendar id from the client>"
-       X-Timezone: "Europe/Madrid"            # optional, default Europe/Madrid
-       X-Working-Hours: "mon-fri 10:00-18:00" # optional; "mon-fri 09:00-13:00,15:00-18:00; sat 10:00-12:00"
-       X-Slot-Minutes: "30"                   # optional, default 30
-       X-Buffer-Minutes: "15"                 # optional, gap kept around every event, default 15
-       X-Min-Notice-Hours: "12"               # optional, default 12
-       X-Max-Days-Ahead: "60"                 # optional, default 60
-       X-Event-Title: "Consultation"          # optional
-   agent:
-     disabled_tools: [check_setup]            # operator tool, not for visitors
-   ```
-
-2. Run the setup check (prints exactly what is wrong; never edits events):
-
-   ```bash
-   CALENDAR_MCP_API_KEY=... poetry run python scripts/check_calendar_setup.py --url https://google-calendar-mcp-<env>-....run.app/mcp --calendar-id "<id>"
-   ```
-
-   | Message | Meaning / fix |
-   |---|---|
-   | `Calendar not found or not shared` | Wrong ID, or not shared with the service account email. |
-   | `read-only` | Shared as "See all event details"; change to **Make changes to events**. |
-   | `Unknown timezone` / `Bad working hours` | Fix the header value. |
-
-3. Add this block to the agent prompt (used on the Optigenia TEST agents `web_agent` / `web_test_es`). Chat history keeps only the agent's text, not tool results, so the agent shows the visitor a **booking reference** and uses it later to reschedule or cancel:
-
+```bash
+python scripts/setup_calendar_agent.py --env test --tenant <tenant> --agent <agent> \
+    --calendar-id "<id from the client>" \
+    [--hours "mon-fri 10:00-18:00; sat 10:00-13:00"] [--timezone Europe/Madrid] \
+    [--slot-minutes 30] [--buffer-minutes 15] [--notice-hours 12] [--title "Consultation"] \
+    [--max-per-visitor 2] [--max-upcoming 30] [--create-key]
 ```
-STAGE 4C — BOOK A CONSULTATION (tools: get_available_slots, book_slot, reschedule_booking, cancel_booking):
-- Visitor wants a consultation/call/meeting → call get_available_slots (pass date_from/date_to if they name days). Offer at most 3 options. Times are in the business timezone returned as "timezone" (Madrid time): say so, and convert if the visitor is elsewhere.
-- ALWAYS, before booking, send ONE confirmation message and wait for an explicit "yes", even if the visitor already gave every detail: date, time in business (Madrid) time (and in the visitor's time if they said they are elsewhere), name, contact (email OR phone). Never call book_slot before that yes. Only book a time you listed from get_available_slots; times the visitor names without a timezone are Madrid time unless they clearly say otherwise (then convert and confirm).
-- Then call book_slot(date, time, name, contact, notes). Say it is booked ONLY if the result status is "booked"; restate date, time, timezone. Give the visitor the returned booking_id as their "Booking reference" (exact characters) and ask them to keep it.
-- status slot_taken or invalid_slot → that time is gone: offer the alternatives from the result. status error → say the booking did not go through, offer to retry or optigenia.cc. NEVER claim a booking that did not return "booked".
-- Change or cancel: ONLY via reschedule_booking / cancel_booking with the booking reference you gave earlier in this chat (re-read your earlier message; if you do not have it, ask the visitor for it). NEVER call book_slot again to move or change a booking; status already_booked means exactly that. Confirm before cancelling. Never reveal other people's bookings or why a time is busy.
-- No invitation email is sent: the team sees the booking in their calendar. Do not promise an email.
-After a booking, still offer save_lead if contact and pain are not captured yet.
+
+It runs the setup check first. If the calendar is not ready (not shared, read-only, wrong ID, bad hours) it prints what to fix and changes nothing. Otherwise it creates or updates the tenant's calendar MCP server entry, adds the booking prompt block to the agent (replacing an older copy), turns off the operator-only `check_setup` tool, and prints `READY`. Safe to re-run: the entry and the block are replaced, never duplicated. Settings you leave out use the server defaults. `--remove` undoes it. Changes apply on the next chat message, no redeploy.
+
+Things to know:
+- A tenant has one calendar (tool names would clash otherwise), so agents of one tenant share it. One tenant per client.
+- `--create-key` makes the tenant's `<TENANT>_CALENDAR_MCP_API_KEY` in the secrets bundle and allows it on the server. Keep one key per client.
+- The entry sends `X-Unibot-User-Id` (unibot's `forward_user_identity`), which ties each booking to the chat visitor.
+- The entry it writes looks like this (the calendar and hours are the only per-client values):
+
+  ```yaml
+  transport: streamable_http
+  url: "https://google-calendar-mcp-<env>-....run.app/mcp"
+  credentials_helper: "gsm"
+  config: {forward_user_identity: true}
+  headers:
+    X-Api-Key: "gsm://CALENDAR_MCP_API_KEY"   # tenant-scoped secret, listed in the server's GOOGLE_CALENDAR_MCP_API_KEYS
+    X-Calendar-Id: "<calendar id from the client>"
+    X-Timezone: "Europe/Madrid"            # default Europe/Madrid
+    X-Working-Hours: "mon-fri 10:00-18:00" # "mon-fri 09:00-13:00,15:00-18:00; sat 10:00-12:00"
+    X-Slot-Minutes: "30"                   # default 30
+    X-Buffer-Minutes: "15"                 # gap kept around every event, default 15
+    X-Min-Notice-Hours: "12"               # default 12
+    X-Max-Days-Ahead: "60"                 # default 60
+    X-Max-Bookings-Per-Visitor: "2"        # upcoming bookings one visitor may hold, default 2
+    X-Max-Upcoming-Bookings: "30"          # whole calendar; at this point online booking stops, default 30
+    X-Event-Title: "Consultation"
+  ```
+
+Check a calendar without changing anything:
+
+```bash
+CALENDAR_MCP_API_KEY=... poetry run python scripts/check_calendar_setup.py --url https://google-calendar-mcp-<env>-....run.app/mcp --calendar-id "<id>"
 ```
+
+| Message | Meaning / fix |
+|---|---|
+| `Calendar not found or not shared` | Wrong ID, or not shared with the service account email. |
+| `read-only` | Shared as "See all event details"; change to **Make changes to events**. |
+| `Unknown timezone` / `Bad working hours` | Fix the value. |
+
+The prompt block is `scripts/calendar_booking_prompt.txt` in the unibot repo: offer slots, confirm with an explicit yes before booking, rescheduling or cancelling, show the booking reference, never book again to change something, reveal nothing about anyone else.
 
 ## Behaviour and limits
 
@@ -72,15 +77,11 @@ After a booking, still offer save_lead if contact and pain are not captured yet.
 - Times are computed in the configured timezone, so daylight saving is handled by the calendar rules, not fixed offsets.
 - Google calls time out after 10 s and are retried; if the booking cannot be confirmed the tool says `NOT booked`.
 - Visitor name, contact and notes are saved as plain text in the event description (no HTML).
-- A visitor can only change a booking whose `booking_id` they were given in the conversation; events the owner created are untouchable.
+- **Visitors are anonymous and isolated.** Every booking is tied to the chat visitor (a hash of unibot's visitor id, never stored raw). Reschedule and cancel need the booking reference *and* the same visitor; for anyone else the answer is exactly "no such booking". The reference is also derived from the visitor, so typing somebody's name, email or phone (even with the exact slot) gives a different reference, never theirs, and says nothing about whether they have a booking. Events the owner created are untouchable. A chat without a visitor id cannot book.
+- **Caps** so one visitor or a bot cannot fill the calendar: `X-Max-Bookings-Per-Visitor` (default 2) and `X-Max-Upcoming-Bookings` (default 30, whole calendar). Both answer `limit_reached` with no information about other people. A bot that rotates identities is stopped by the total cap; the owner then sees the calendar fill with obvious junk and can delete it.
 - **No invitations.** A service account cannot add attendees (or send invitation emails) unless the client's Google Workspace admin grants domain-wide delegation. So the visitor gets no calendar invite; the owner sees the event in the shared calendar. Send a confirmation by email/WhatsApp from the agent flow (e.g. Resend, as save-lead does) if the visitor needs one.
 - Every booking-mode call needs `X-Api-Key` matching one of the comma-separated `GOOGLE_CALENDAR_MCP_API_KEYS` in the server's secret bundle (one key per client; rotate by adding the new one, switching the client, removing the old). Without it anyone who knew a calendar ID (a primary calendar's ID is the owner's email) could book through the public endpoint.
 - The service account key lives in the `unibot-<env>-secrets` bundle as `GOOGLE_CALENDAR_SA_KEY` (Base64 JSON). Rotate: create a new key for the service account, upload, delete the old key.
-
-## Legacy mode
-
-Callers that send their own `X-Service-Account-Key` (Base64 service account JSON) and no `X-Calendar-Id` still get the original raw tools (`list_events`, `create_event`, ...). Do not use that for visitor-facing agents.
-Endpoints: `/mcp` (streamable HTTP, stateless, preferred) and `/sse` (kept for existing clients).
 
 ## Tests
 

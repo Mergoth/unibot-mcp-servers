@@ -5,6 +5,7 @@ on:
     branches: [ main, development ]
   pull_request:
     branches: [ main, development ]
+  workflow_dispatch:   # Actions > Run workflow on any branch: tests, then deploys to TEST only (PROD needs a push to main)
 
 env:
   PYTHON_VERSION: "3.12"
@@ -45,13 +46,13 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Run unit tests
-        run: poetry run pytest --ignore=tests/test_smoke_google_calendar.py --ignore=tests/test_smoke_save_lead.py --ignore=tests/test_smoke_calendar_booking.py
+        run: poetry run pytest --ignore=tests/test_smoke_save_lead.py --ignore=tests/test_smoke_calendar_booking.py
 
   build-deploy-test:
     name: Build & Deploy to TEST (${{ matrix.service }})
     runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: test
-    if: github.ref == 'refs/heads/development'
+    if: github.ref == 'refs/heads/development' || github.event_name == 'workflow_dispatch'
     environment: TEST
     permissions:
       contents: read
@@ -136,7 +137,7 @@ jobs:
       matrix:
         include:
           - service: google-calendar
-            test_file: tests/test_smoke_google_calendar.py
+            test_file: tests/test_smoke_calendar_booking.py
           - service: save-lead
             test_file: tests/test_smoke_save_lead.py
     steps:
@@ -168,17 +169,26 @@ jobs:
       - name: Install dependencies
         run: poetry install --no-interaction
 
+      - name: Auth to GCP (smoke test reads its keys from the TEST secrets bundle)
+        if: matrix.service == 'google-calendar'
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
+
       - name: Run smoke tests
         env:
-          MCP_SERVER_URL: ${{ matrix.service == 'google-calendar' && needs.build-deploy-test.outputs.google-calendar-url || needs.build-deploy-test.outputs.save-lead-url }}/sse
+          MCP_SERVER_URL: ${{ matrix.service == 'google-calendar' && format('{0}/mcp', needs.build-deploy-test.outputs.google-calendar-url) || format('{0}/sse', needs.build-deploy-test.outputs.save-lead-url) }}
           SA_KEY_B64: ${{ secrets.SA_KEY_B64 }}
+          SMOKE_BUNDLE: ${{ matrix.service == 'google-calendar' && 'unibot-test-secrets' || '' }}
+          SMOKE_CALENDAR_ID: ${{ vars.SMOKE_CALENDAR_ID }}
+          CLOUDSDK_CORE_PROJECT: ${{ vars.GCP_PROJECT }}
         run: poetry run pytest ${{ matrix.test_file }} -v
 
   build-deploy-prod:
     name: Build & Deploy to PROD (${{ matrix.service }})
     runs-on: [self-hosted, macOS, ARM64, unibot-mcp-servers]
     needs: test
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     environment: PROD
     permissions:
       contents: read
@@ -265,7 +275,7 @@ jobs:
       matrix:
         include:
           - service: google-calendar
-            test_file: tests/test_smoke_google_calendar.py
+            test_file: tests/test_smoke_calendar_booking.py
           - service: save-lead
             test_file: tests/test_smoke_save_lead.py
     steps:
@@ -299,6 +309,7 @@ jobs:
 
       - name: Run smoke tests
         env:
-          MCP_SERVER_URL: ${{ matrix.service == 'google-calendar' && needs.build-deploy-prod.outputs.google-calendar-url || needs.build-deploy-prod.outputs.save-lead-url }}/sse
+          # google-calendar on PROD: only the "wrong API key is rejected" check runs (no calendar or keys are configured here)
+          MCP_SERVER_URL: ${{ matrix.service == 'google-calendar' && format('{0}/mcp', needs.build-deploy-prod.outputs.google-calendar-url) || format('{0}/sse', needs.build-deploy-prod.outputs.save-lead-url) }}
           SA_KEY_B64: ${{ secrets.SA_KEY_B64 }}
         run: poetry run pytest ${{ matrix.test_file }} -v

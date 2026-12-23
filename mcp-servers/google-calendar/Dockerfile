@@ -23,5 +23,5 @@ ENV PORT=8080
 EXPOSE 8080
 
 # Command to run the server
-# Serves streamable-http (stateless) at /mcp and SSE at /sse on $PORT
+# Serves streamable-http (stateless) at /mcp on $PORT
 CMD ["python", "main.py"]
