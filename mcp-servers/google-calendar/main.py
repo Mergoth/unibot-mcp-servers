@@ -169,6 +169,13 @@ def cancel_booking(booking_id: str) -> dict:
 
 
 @mcp.tool
+def my_bookings() -> dict:
+    """Read-only: list this visitor's upcoming bookings (booking_id, date, time). Use it to check what really
+    happened when a booking, change or cancellation may not have gone through. Never changes anything."""
+    return _booker.get().mine()
+
+
+@mcp.tool
 def check_setup() -> dict:
     """Setup check for operators (disable for the visitor agent): is the calendar shared with the service
     account with write access, and is the config valid?"""

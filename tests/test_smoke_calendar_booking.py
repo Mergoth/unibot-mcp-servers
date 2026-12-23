@@ -101,7 +101,7 @@ async def test_booking_lifecycle_on_live_calendar(url, gcal):
     try:
         async with _client(url) as alice, _client(url, BOB) as bob:
             names = {t.name for t in await alice.list_tools()}
-            assert names == {"get_available_slots", "book_slot", "reschedule_booking", "cancel_booking", "check_setup"}  # no raw tools
+            assert names == {"get_available_slots", "book_slot", "reschedule_booking", "cancel_booking", "check_setup", "my_bookings"}  # no raw tools
 
             setup = await _call(alice, "check_setup")
             assert setup["ok"], setup

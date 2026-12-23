@@ -51,6 +51,11 @@ class FakeCalendar:
         return [e["id"] for e in self.events.values() if e["status"] != "cancelled"
                 and e.get("extendedProperties", {}).get("private", {}).get(key) == value]
 
+    def upcoming_events(self, key, value, tmin):
+        self._guard()
+        return [e for e in self.events.values() if e["status"] != "cancelled"
+                and e.get("extendedProperties", {}).get("private", {}).get(key) == value]
+
     def get(self, eid):
         self._guard()
         if eid not in self.events:
@@ -450,3 +455,24 @@ def test_setup_check_messages():
     # shared but not yet subscribed: auto-subscribe then judge access
     sub = b.check_setup(_FakeSvc(_http_error(404), {"accessRole": "owner"}), c, "sa@x.iam")
     assert sub["ok"]
+
+
+def test_my_bookings_lists_only_this_visitors_upcoming_bookings():
+    cal = FakeCalendar()
+    day = (NOW + timedelta(days=3)).date().isoformat()
+    slots = booker(cal).slots(day, day)
+    first = slots["days"][0]["times"][0] if slots.get("days") else None
+    assert first, slots
+    mine = booker(cal).book(day, first, "Ana", "ana@example.com")
+    assert mine["booked"]
+    assert booker(cal).mine() == {"status": "ok", "bookings": [mine | {"status": "booked"}]}
+    assert booker(cal, visitor="someone-else").mine() == {"status": "ok", "bookings": []}
+    booker(cal).cancel(mine["booking_id"])
+    assert booker(cal).mine()["bookings"] == []
+
+
+def test_my_bookings_needs_visitor_and_reports_calendar_errors():
+    cal = FakeCalendar()
+    assert booker(cal, visitor="").mine()["status"] == "error"
+    cal.fail = b.CalendarUnavailable("down")
+    assert booker(cal).mine()["status"] == "error"
