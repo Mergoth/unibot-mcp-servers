@@ -39,6 +39,12 @@ module "cloudrun" {
   container_image       = var.container_image
   service_account_email = module.iam.service_account_email
 
+  # Secrets (RESEND_API_KEY, CONTACT_TO_EMAIL, CONTACT_FROM_EMAIL) come from the shared bundle unibot-prod-secrets
+  env_vars = {
+    GCP_PROJECT = var.project_id
+    ENVIRONMENT = "prod"
+  }
+
   cpu_limit             = var.cloudrun_cpu
   memory_limit          = var.cloudrun_memory
   min_instances         = var.cloudrun_min_instances

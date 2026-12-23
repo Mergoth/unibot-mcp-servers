@@ -2,8 +2,11 @@ import os
 import re
 import logging
 import json
+import base64
 import contextlib
 import httpx
+import nh3
+from datetime import datetime, timezone
 from typing import Any, Optional
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, Field, model_validator
@@ -101,12 +104,51 @@ def is_valid_contact(contact: str) -> bool:
         
     return False
 
-# 3. Delivery: the optigenia.cc website contact endpoint (it emails the owner's inbox)
-DEFAULT_CONTACT_FORM_URL = "https://optigenia.cc/api/contact"
+# 3. Delivery: same Resend call the optigenia.cc site (consult-landing /api/contact) makes.
+RESEND_URL = "https://api.resend.com/emails"
+SECRET_KEYS = ("RESEND_API_KEY", "CONTACT_TO_EMAIL", "CONTACT_FROM_EMAIL")
+_METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+_bundle_cache: Optional[dict] = None
 
 
-def build_contact_form_payload(lead: SaveLeadInput) -> dict:
-    """Map a lead onto the website contact form fields (fullName, contact, challenge)."""
+async def _load_bundle() -> dict:
+    """Read the shared unibot-{env}-secrets JSON bundle from Secret Manager (Cloud Run SA)."""
+    global _bundle_cache
+    if _bundle_cache is not None:
+        return _bundle_cache
+    project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
+    if not project or not env:
+        return {}
+    name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
+    try:
+        async with httpx.AsyncClient() as client:
+            tok = await client.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
+            tok.raise_for_status()
+            resp = await client.get(
+                f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{name}/versions/latest:access",
+                headers={"Authorization": f"Bearer {tok.json()['access_token']}"},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            _bundle_cache = json.loads(base64.b64decode(resp.json()["payload"]["data"]))
+    except Exception:
+        logger.exception("Could not read secrets bundle")
+        return {}
+    return _bundle_cache
+
+
+async def get_secret(key: str) -> Optional[str]:
+    """Env var first, then the shared secrets bundle (same order as unibot services)."""
+    return os.getenv(key) or (await _load_bundle()).get(key)
+
+
+def _esc(value: Any) -> str:
+    return nh3.clean(str(value or ""), tags=set())
+
+
+def build_email(lead: SaveLeadInput, from_email: str, to_email: str) -> dict:
+    """Subject and html layout identical to the site's contact form mail, values escaped."""
+    name = lead.name or lead.business_name or lead.industry
     details = [
         ("Business", lead.business_name),
         ("Industry", lead.industry),
@@ -114,29 +156,41 @@ def build_contact_form_payload(lead: SaveLeadInput) -> dict:
         ("Language", lead.language),
         ("Summary", lead.transcript_summary),
     ]
-    challenge = "Lead from the optigenia.cc demo bot. " + " | ".join(f"{k}: {v}" for k, v in details if v)
+    challenge = "<br>".join(f"{k}: {_esc(v)}" for k, v in details if v) or "Not provided"
+    full_name = f"[Bot Lead] {name}"
     return {
-        "fullName": f"[Bot Lead] {lead.name or lead.business_name or lead.industry}"[:80],
-        "contact": lead.contact,
-        "challenge": challenge[:1000],
+        "from": from_email,
+        "to": [to_email],
+        "subject": f"New Contact Form Submission from {sanitize_text(full_name, 100)}",
+        "html": (
+            "<h2>New Contact Form Submission</h2>"
+            f"<p><strong>Name:</strong> {_esc(full_name)}</p>"
+            f"<p><strong>Contact (Email/Phone):</strong> {_esc(lead.contact)}</p>"
+            f"<p><strong>Biggest Challenge:</strong><br>{challenge}</p>"
+            f"<p><strong>Submitted:</strong> {datetime.now(timezone.utc).isoformat()}</p>"
+        ),
     }
 
 
 async def send_lead_email(lead: SaveLeadInput) -> bool:
-    url = os.getenv("CONTACT_FORM_URL", DEFAULT_CONTACT_FORM_URL)
-    payload = build_contact_form_payload(lead)
+    api_key, to_email, from_email = [await get_secret(k) for k in SECRET_KEYS]
+    if not (api_key and to_email and from_email):
+        logger.error("Missing Resend configuration (RESEND_API_KEY / CONTACT_TO_EMAIL / CONTACT_FROM_EMAIL)")
+        return False
+    payload = build_email(lead, from_email, to_email)
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     async with httpx.AsyncClient() as client:
         # Retry logic: try once, then retry once if it fails
         for attempt in range(2):
             try:
-                response = await client.post(url, json=payload, timeout=10.0)
-                logger.info(f"Contact form POST attempt {attempt+1} response: status={response.status_code} body={response.text}")
+                response = await client.post(RESEND_URL, headers=headers, json=payload, timeout=10.0)
+                logger.info(f"Resend attempt {attempt+1} response: status={response.status_code}")
                 if response.status_code == 200:
                     return True
-                logger.warning(f"Contact form returned non-200 response: {response.status_code} {response.text}")
+                logger.warning(f"Resend returned non-200 response: {response.status_code} {response.text}")
             except Exception:
-                logger.exception(f"Exception calling contact form on attempt {attempt+1}")
+                logger.exception(f"Exception calling Resend on attempt {attempt+1}")
         return False
 
 # 4. MCP Server Initialization
