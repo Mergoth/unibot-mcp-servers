@@ -16,11 +16,12 @@ RUN poetry config virtualenvs.create false \
     && poetry install --without dev --no-interaction --no-ansi
 
 # Copy application code
-COPY mcp-servers/google-calendar/main.py .
+COPY mcp-servers/google-calendar/main.py mcp-servers/google-calendar/booking.py ./
 
 # Expose port (default 8080 for Cloud Run)
 ENV PORT=8080
 EXPOSE 8080
 
 # Command to run the server
-CMD ["sh", "-c", "fastmcp run main.py:mcp --host 0.0.0.0 --port $PORT --transport sse"]
+# Serves streamable-http (stateless) at /mcp and SSE at /sse on $PORT
+CMD ["python", "main.py"]

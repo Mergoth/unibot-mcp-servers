@@ -1,0 +1,76 @@
+# Google Calendar booking: setup
+
+Lets a Unibot agent tell website visitors when a consultation is possible, book it, and reschedule or cancel
+it in the same conversation. No OAuth: the client **shares a calendar** with our service account.
+
+Service account (one per environment, Cloud Run runtime identity of `google-calendar-mcp-<env>`):
+
+| Env | Email to share with |
+|---|---|
+| TEST | `google-calendar-mcp-test@mygcptestproject-258612.iam.gserviceaccount.com` |
+| PROD | `google-calendar-mcp-prod@mygcptestproject-258612.iam.gserviceaccount.com` |
+
+## For the client (2 minutes)
+
+1. Google Calendar > the calendar you want bookings in (a **dedicated calendar** is best: Settings > Add calendar > Create new) > *Settings and sharing*.
+2. *Share with specific people* > add the service account email above > permission **Make changes to events** (not "See all event details").
+3. *Integrate calendar* > copy the **Calendar ID** and send it to us. Also tell us: working days and hours, timezone, slot length.
+
+Everything already in that calendar blocks those times. Visitors never see titles, attendees or details of existing events.
+
+## For us
+
+1. Put the calendar in the agent's MCP server settings in unibot (`config/seed_*.yaml` or the admin API). The model never sees these values:
+
+   ```yaml
+   google-calendar:
+     transport: streamable_http
+     url: "https://google-calendar-mcp-<env>-....run.app/mcp"
+     headers:
+       X-Calendar-Id: "<calendar id from the client>"
+       X-Timezone: "Europe/Madrid"            # optional, default Europe/Madrid
+       X-Working-Hours: "mon-fri 10:00-18:00" # optional; "mon-fri 09:00-13:00,15:00-18:00; sat 10:00-12:00"
+       X-Slot-Minutes: "30"                   # optional, default 30
+       X-Buffer-Minutes: "15"                 # optional, gap kept around every event, default 15
+       X-Min-Notice-Hours: "12"               # optional, default 12
+       X-Max-Days-Ahead: "60"                 # optional, default 60
+       X-Event-Title: "Consultation"          # optional
+   agent:
+     disabled_tools: [check_setup]            # operator tool, not for visitors
+   ```
+
+2. Run the setup check (prints exactly what is wrong; never edits events):
+
+   ```bash
+   poetry run python scripts/check_calendar_setup.py --url https://google-calendar-mcp-<env>-....run.app/mcp --calendar-id "<id>"
+   ```
+
+   | Message | Meaning / fix |
+   |---|---|
+   | `Calendar not found or not shared` | Wrong ID, or not shared with the service account email. |
+   | `read-only` | Shared as "See all event details"; change to **Make changes to events**. |
+   | `Unknown timezone` / `Bad working hours` | Fix the header value. |
+
+3. Prompt for the agent: offer slots (`get_available_slots`), confirm **date, time, timezone, name and contact**, then `book_slot`.
+   Say it is booked only if `status` is `booked`. Keep `booking_id` for `reschedule_booking` / `cancel_booking`.
+
+## Behaviour and limits
+
+- Conflicts are checked again right before and right after writing, so two visitors cannot take one slot. The same request retried returns the same booking, not a duplicate.
+- Times are computed in the configured timezone, so daylight saving is handled by the calendar rules, not fixed offsets.
+- Google calls time out after 10 s and are retried; if the booking cannot be confirmed the tool says `NOT booked`.
+- Visitor name, contact and notes are saved as plain text in the event description (no HTML).
+- A visitor can only change a booking whose `booking_id` they were given in the conversation; events the owner created are untouchable.
+- **No invitations.** A service account cannot add attendees (or send invitation emails) unless the client's Google Workspace admin grants domain-wide delegation. So the visitor gets no calendar invite; the owner sees the event in the shared calendar. Send a confirmation by email/WhatsApp from the agent flow (e.g. Resend, as save-lead does) if the visitor needs one.
+- The service account key lives in the `unibot-<env>-secrets` bundle as `GOOGLE_CALENDAR_SA_KEY` (Base64 JSON). Rotate: create a new key for the service account, upload, delete the old key.
+
+## Legacy mode
+
+Callers that send their own `X-Service-Account-Key` (Base64 service account JSON) and no `X-Calendar-Id` still get the original raw tools (`list_events`, `create_event`, ...). Do not use that for visitor-facing agents.
+Endpoints: `/mcp` (streamable HTTP, stateless, preferred) and `/sse` (kept for existing clients).
+
+## Tests
+
+- `poetry run pytest tests/test_booking.py`: slots, daylight saving, conflicts, idempotency, ownership.
+- Live smoke on the TEST calendar (books, checks, reschedules, cancels, cleans up):
+  `SMOKE_CALENDAR_ID=... GOOGLE_CALENDAR_SA_KEY=<base64 key> [MCP_SERVER_URL=https://.../mcp] poetry run pytest tests/test_smoke_calendar_booking.py -v`

@@ -46,5 +46,8 @@ module "cloudrun" {
   
   allow_public_access   = true # MCP server relies on IAM auth
 
-  env_vars = {}
+  env_vars = {
+    GCP_PROJECT = var.project_id
+    ENVIRONMENT = "test"
+  }
 }

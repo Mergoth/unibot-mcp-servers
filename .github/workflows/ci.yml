@@ -45,7 +45,7 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Run unit tests
-        run: poetry run pytest --ignore=tests/test_smoke_google_calendar.py --ignore=tests/test_smoke_save_lead.py
+        run: poetry run pytest --ignore=tests/test_smoke_google_calendar.py --ignore=tests/test_smoke_save_lead.py --ignore=tests/test_smoke_calendar_booking.py
 
   build-deploy-test:
     name: Build & Deploy to TEST (${{ matrix.service }})
