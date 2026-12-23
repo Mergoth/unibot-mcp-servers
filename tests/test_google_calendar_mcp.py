@@ -13,7 +13,7 @@ import main
 @pytest.mark.asyncio
 async def test_only_booking_tools_are_exposed():
     names = {t.name for t in await main.mcp.list_tools()}
-    assert names == {"get_available_slots", "book_slot", "reschedule_booking", "cancel_booking", "check_setup"}
+    assert names == {"get_available_slots", "book_slot", "reschedule_booking", "cancel_booking", "my_bookings", "check_setup"}
 
 
 def test_no_legacy_surface_left():

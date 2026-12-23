@@ -295,6 +295,14 @@ class GoogleCalendar:
             privateExtendedProperty=f"{key}={value}", fields="items(id,status)"))
         return [e["id"] for e in res.get("items", []) if e.get("status") != "cancelled"]
 
+    def upcoming_events(self, key: str, value: str, tmin: datetime) -> list[dict]:
+        """Future, non-cancelled events of ours with private property key=value (id, start, properties only)."""
+        res = self._run(self.svc.events().list(
+            calendarId=self.cid, timeMin=tmin.isoformat(), singleEvents=True, showDeleted=False, maxResults=250,
+            orderBy="startTime", privateExtendedProperty=f"{key}={value}",
+            fields="items(id,status,start,extendedProperties)"))
+        return [e for e in res.get("items", []) if e.get("status") != "cancelled"]
+
     def get(self, event_id: str) -> dict:
         return self._run(self.svc.events().get(calendarId=self.cid, eventId=event_id))
 
@@ -470,6 +478,16 @@ class Booker:
             return self._view(ev, "booked")
         except CalendarUnavailable as e:
             return _err(f"NOT confirmed: {e} Do not tell the visitor it is booked. Retrying with the same details is safe.")
+
+    def mine(self) -> dict:
+        """Read-only: this visitor's upcoming bookings. Lets the agent check the real state, e.g. after a timeout."""
+        if (bad := self._no_visitor()):
+            return bad
+        try:
+            evs = [e for e in self.cal.upcoming_events(VISITOR_KEY, self.vhash, self.clock()) if self._is_mine(e)]
+        except CalendarUnavailable as e:
+            return _err(f"Could not read the calendar: {e}")
+        return {"status": "ok", "bookings": [self._view(e, "booked") for e in evs]}
 
     def _own(self, booking_id: str) -> dict:
         if not self.vhash:
