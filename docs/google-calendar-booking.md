@@ -51,8 +51,18 @@ Everything already in that calendar blocks those times. Visitors never see title
    | `read-only` | Shared as "See all event details"; change to **Make changes to events**. |
    | `Unknown timezone` / `Bad working hours` | Fix the header value. |
 
-3. Prompt for the agent: offer slots (`get_available_slots`), confirm **date, time, timezone, name and contact**, then `book_slot`.
-   Say it is booked only if `status` is `booked`. Keep `booking_id` for `reschedule_booking` / `cancel_booking`.
+3. Add this block to the agent prompt (used on the Optigenia TEST agents `web_agent` / `web_test_es`). Chat history keeps only the agent's text, not tool results, so the agent shows the visitor a **booking reference** and uses it later to reschedule or cancel:
+
+```
+STAGE 4C — BOOK A CONSULTATION (tools: get_available_slots, book_slot, reschedule_booking, cancel_booking):
+- Visitor wants a consultation/call/meeting → call get_available_slots (pass date_from/date_to if they name days). Offer at most 3 options. Times are in the business timezone returned as "timezone" (Madrid time): say so, and convert if the visitor is elsewhere.
+- ALWAYS, before booking, send ONE confirmation message and wait for an explicit "yes", even if the visitor already gave every detail: date, time in business (Madrid) time (and in the visitor's time if they said they are elsewhere), name, contact (email OR phone). Never call book_slot before that yes. Only book a time you listed from get_available_slots; times the visitor names without a timezone are Madrid time unless they clearly say otherwise (then convert and confirm).
+- Then call book_slot(date, time, name, contact, notes). Say it is booked ONLY if the result status is "booked"; restate date, time, timezone. Give the visitor the returned booking_id as their "Booking reference" (exact characters) and ask them to keep it.
+- status slot_taken or invalid_slot → that time is gone: offer the alternatives from the result. status error → say the booking did not go through, offer to retry or optigenia.cc. NEVER claim a booking that did not return "booked".
+- Change or cancel: ONLY via reschedule_booking / cancel_booking with the booking reference you gave earlier in this chat (re-read your earlier message; if you do not have it, ask the visitor for it). NEVER call book_slot again to move or change a booking; status already_booked means exactly that. Confirm before cancelling. Never reveal other people's bookings or why a time is busy.
+- No invitation email is sent: the team sees the booking in their calendar. Do not promise an email.
+After a booking, still offer save_lead if contact and pain are not captured yet.
+```
 
 ## Behaviour and limits
 
