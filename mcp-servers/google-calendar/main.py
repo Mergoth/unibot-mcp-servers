@@ -2,7 +2,9 @@ import datetime
 import logging
 import base64
 import json
+import hmac
 import os
+import time
 from contextvars import ContextVar
 from typing import Optional
 
@@ -86,25 +88,40 @@ _sa_cache: dict = {}
 _METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 
 
+_bundle_cache: dict = {"at": 0.0, "data": {}}
+
+
 def _load_bundle_secret(key: str) -> Optional[str]:
-    """Env var first, then the shared unibot-{env}-secrets bundle in Secret Manager (Cloud Run SA)."""
+    """Env var first, then the shared unibot-{env}-secrets bundle in Secret Manager (Cloud Run SA).
+    The bundle is cached 5 minutes, so rotating keys needs no redeploy."""
     if os.getenv(key):
         return os.getenv(key)
     project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
     if not project or not env:
         return None
-    name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
-    try:
-        tok = httpx.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
-        tok.raise_for_status()
-        resp = httpx.get(
-            f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{name}/versions/latest:access",
-            headers={"Authorization": f"Bearer {tok.json()['access_token']}"}, timeout=10.0)
-        resp.raise_for_status()
-        return json.loads(base64.b64decode(resp.json()["payload"]["data"])).get(key)
-    except Exception:
-        logger.exception("Could not read secrets bundle")
-        return None
+    if time.time() - _bundle_cache["at"] > 300 or key not in _bundle_cache["data"]:
+        name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
+        try:
+            tok = httpx.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
+            tok.raise_for_status()
+            resp = httpx.get(
+                f"https://secretmanager.googleapis.com/v1/projects/{project}/secrets/{name}/versions/latest:access",
+                headers={"Authorization": f"Bearer {tok.json()['access_token']}"}, timeout=10.0)
+            resp.raise_for_status()
+            _bundle_cache.update(at=time.time(), data=json.loads(base64.b64decode(resp.json()["payload"]["data"])))
+        except Exception:
+            logger.exception("Could not read secrets bundle")
+    return _bundle_cache["data"].get(key)
+
+
+def _check_api_key(headers) -> None:
+    """Booking mode needs a per-client key: calendar ids alone are guessable (a primary calendar id is an email)."""
+    allowed = [k.strip() for k in (_load_bundle_secret("GOOGLE_CALENDAR_MCP_API_KEYS") or "").split(",") if k.strip()]
+    if not allowed:
+        raise Exception("Server is not configured for booking (no GOOGLE_CALENDAR_MCP_API_KEYS).")
+    given = headers.get("x-api-key", "")
+    if not any(hmac.compare_digest(given, k) for k in allowed):
+        raise Exception("Unauthorized: missing or invalid X-Api-Key.")
 
 
 def _server_credentials():
@@ -171,6 +188,7 @@ class GoogleAuthMiddleware(Middleware):
             raise Exception(f"Tool '{name}' is not available for this client.")
 
         if mode == "booking":
+            _check_api_key(headers)
             try:
                 cfg = booking.parse_config(headers)
             except booking.ConfigError as e:

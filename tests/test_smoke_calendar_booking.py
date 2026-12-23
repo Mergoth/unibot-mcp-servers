@@ -5,6 +5,7 @@ Required env:
   SMOKE_CALENDAR_ID        calendar shared with the service account (use the TEST calendar, never a client's)
   GOOGLE_CALENDAR_SA_KEY   Base64 service account JSON (also used to start a local server and to verify events)
 Optional:
+  CALENDAR_MCP_API_KEY     X-Api-Key accepted by the server (default for the local server: a throwaway value)
   MCP_SERVER_URL           deployed server, e.g. https://google-calendar-mcp-test-....run.app/mcp
                            (default: starts a local server on :8091)
 
@@ -30,7 +31,8 @@ ROOT = Path(__file__).parent.parent
 
 pytestmark = pytest.mark.skipif(not (CAL_ID and SA_KEY), reason="SMOKE_CALENDAR_ID and GOOGLE_CALENDAR_SA_KEY required")
 
-HEADERS = {"X-Calendar-Id": CAL_ID or "", "X-Timezone": "Europe/Madrid", "X-Working-Hours": "mon-fri 10:00-18:00",
+API_KEY = os.getenv("CALENDAR_MCP_API_KEY") or "smoke-local-key"
+HEADERS = {"X-Api-Key": API_KEY, "X-Calendar-Id": CAL_ID or "", "X-Timezone": "Europe/Madrid", "X-Working-Hours": "mon-fri 10:00-18:00",
            "X-Slot-Minutes": "30", "X-Buffer-Minutes": "15", "X-Min-Notice-Hours": "12"}
 
 
@@ -40,7 +42,7 @@ def url():
         yield os.environ["MCP_SERVER_URL"]
         return
     proc = subprocess.Popen([sys.executable, "main.py"], cwd=ROOT / "mcp-servers/google-calendar",
-                            env={**os.environ, "PORT": str(PORT)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            env={**os.environ, "PORT": str(PORT), "GOOGLE_CALENDAR_MCP_API_KEYS": API_KEY}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(80):
             try:
@@ -135,6 +137,13 @@ async def test_booking_lifecycle_on_live_calendar(url, gcal):
                 gcal.events().delete(calendarId=CAL_ID, eventId=eid).execute()
             except Exception:
                 pass
+
+
+@pytest.mark.asyncio
+async def test_wrong_api_key_is_rejected(url):
+    async with Client(StreamableHttpTransport(url=url, headers={**HEADERS, "X-Api-Key": "wrong"})) as c:
+        with pytest.raises(Exception, match="X-Api-Key"):
+            await c.call_tool("get_available_slots", {})
 
 
 @pytest.mark.asyncio

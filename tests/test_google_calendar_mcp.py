@@ -132,3 +132,22 @@ async def test_delete_event():
         main._google_service.reset(token)
 
     assert result == {"deleted": "evt1", "calendar_id": "primary"}
+
+
+def test_booking_mode_requires_api_key(monkeypatch):
+    monkeypatch.delenv("GOOGLE_CALENDAR_MCP_API_KEYS", raising=False)
+    with pytest.raises(Exception, match="not configured"):
+        main._check_api_key({"x-api-key": "k"})  # fails closed when the server has no keys
+    monkeypatch.setenv("GOOGLE_CALENDAR_MCP_API_KEYS", "old-key, new-key")
+    main._check_api_key({"x-api-key": "new-key"})
+    for bad in ({}, {"x-api-key": ""}, {"x-api-key": "nope"}):
+        with pytest.raises(Exception, match="X-Api-Key"):
+            main._check_api_key(bad)
+
+
+def test_tool_visibility_by_mode():
+    assert main._mode(None) == "all"
+    assert main._mode({"x-calendar-id": "c"}) == "booking"
+    assert main._mode({"x-service-account-key": "k"}) == "legacy"
+    assert main._mode({"x-calendar-id": "c", "x-service-account-key": "k"}) == "booking"
+    assert main._mode({}) == "booking"

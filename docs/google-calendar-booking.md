@@ -26,7 +26,9 @@ Everything already in that calendar blocks those times. Visitors never see title
    google-calendar:
      transport: streamable_http
      url: "https://google-calendar-mcp-<env>-....run.app/mcp"
+     credentials_helper: "gsm"
      headers:
+       X-Api-Key: "gsm://CALENDAR_MCP_API_KEY"   # tenant-scoped secret, same value as in the server's GOOGLE_CALENDAR_MCP_API_KEYS
        X-Calendar-Id: "<calendar id from the client>"
        X-Timezone: "Europe/Madrid"            # optional, default Europe/Madrid
        X-Working-Hours: "mon-fri 10:00-18:00" # optional; "mon-fri 09:00-13:00,15:00-18:00; sat 10:00-12:00"
@@ -42,7 +44,7 @@ Everything already in that calendar blocks those times. Visitors never see title
 2. Run the setup check (prints exactly what is wrong; never edits events):
 
    ```bash
-   poetry run python scripts/check_calendar_setup.py --url https://google-calendar-mcp-<env>-....run.app/mcp --calendar-id "<id>"
+   CALENDAR_MCP_API_KEY=... poetry run python scripts/check_calendar_setup.py --url https://google-calendar-mcp-<env>-....run.app/mcp --calendar-id "<id>"
    ```
 
    | Message | Meaning / fix |
@@ -72,6 +74,7 @@ After a booking, still offer save_lead if contact and pain are not captured yet.
 - Visitor name, contact and notes are saved as plain text in the event description (no HTML).
 - A visitor can only change a booking whose `booking_id` they were given in the conversation; events the owner created are untouchable.
 - **No invitations.** A service account cannot add attendees (or send invitation emails) unless the client's Google Workspace admin grants domain-wide delegation. So the visitor gets no calendar invite; the owner sees the event in the shared calendar. Send a confirmation by email/WhatsApp from the agent flow (e.g. Resend, as save-lead does) if the visitor needs one.
+- Every booking-mode call needs `X-Api-Key` matching one of the comma-separated `GOOGLE_CALENDAR_MCP_API_KEYS` in the server's secret bundle (one key per client; rotate by adding the new one, switching the client, removing the old). Without it anyone who knew a calendar ID (a primary calendar's ID is the owner's email) could book through the public endpoint.
 - The service account key lives in the `unibot-<env>-secrets` bundle as `GOOGLE_CALENDAR_SA_KEY` (Base64 JSON). Rotate: create a new key for the service account, upload, delete the old key.
 
 ## Legacy mode

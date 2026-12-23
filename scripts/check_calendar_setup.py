@@ -5,6 +5,7 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 
 from fastmcp import Client
@@ -15,9 +16,10 @@ async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", required=True)
     ap.add_argument("--calendar-id", required=True)
+    ap.add_argument("--api-key", default=os.getenv("CALENDAR_MCP_API_KEY", ""), help="X-Api-Key (or env CALENDAR_MCP_API_KEY)")
     ap.add_argument("--header", action="append", default=[], help="extra config header, NAME=VALUE")
     a = ap.parse_args()
-    headers = {"X-Calendar-Id": a.calendar_id, **dict(h.split("=", 1) for h in a.header)}
+    headers = {"X-Api-Key": a.api_key, "X-Calendar-Id": a.calendar_id, **dict(h.split("=", 1) for h in a.header)}
     try:
         async with Client(StreamableHttpTransport(url=a.url, headers=headers)) as c:
             res = await c.call_tool("check_setup", {})
