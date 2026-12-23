@@ -6,3 +6,4 @@ httpx
 sse-starlette
 starlette
 anyio
+nh3
