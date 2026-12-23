@@ -307,7 +307,8 @@ async def handle_call_tool(
     return await call_tool(name, arguments)
 
 # 5. ASGI Application Wrapper
-session_manager = StreamableHTTPSessionManager(app=server)
+# Stateless: Cloud Run revisions/instances come and go; a stored session id would 404 ("Session terminated") for clients.
+session_manager = StreamableHTTPSessionManager(app=server, stateless=True)
 
 class MCPServerASGIApp:
     def __init__(self, session_manager: StreamableHTTPSessionManager):
