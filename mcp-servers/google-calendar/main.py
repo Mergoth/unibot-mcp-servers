@@ -16,6 +16,7 @@ from fastmcp.server.middleware import Middleware, MiddlewareContext
 from fastmcp.server.dependencies import get_http_request
 
 import booking
+import manage
 
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -34,17 +35,20 @@ _METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service
 _bundle_cache: dict = {"at": 0.0, "data": {}}
 
 
-def _load_bundle_secret(key: str, refresh: bool = False) -> Optional[str]:
-    """Env var first, then the shared unibot-{env}-secrets bundle in Secret Manager (Cloud Run SA).
-    The bundle is cached 5 minutes, so rotating keys needs no redeploy. refresh=True re-reads it now
-    (at most once every 10 s)."""
-    if os.getenv(key):
-        return os.getenv(key)
+_TENANT_KEY_SUFFIX = "_CALENDAR_MCP_API_KEY"
+_ADMIN_KEY_NAME = "GOOGLE_CALENDAR_ADMIN_API_KEY"
+
+
+def _const_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _load_bundle(refresh: bool = False, missing_key: Optional[str] = None) -> dict:
     project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
     if not project or not env:
-        return None
+        return {}
     age = time.time() - _bundle_cache["at"]
-    if age > 300 or key not in _bundle_cache["data"] or (refresh and age > 10):
+    if age > 300 or (missing_key and missing_key not in _bundle_cache["data"]) or (refresh and age > 10):
         name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
         try:
             tok = httpx.get(_METADATA, headers={"Metadata-Flavor": "Google"}, timeout=5.0)
@@ -56,7 +60,29 @@ def _load_bundle_secret(key: str, refresh: bool = False) -> Optional[str]:
             _bundle_cache.update(at=time.time(), data=json.loads(base64.b64decode(resp.json()["payload"]["data"])))
         except Exception:
             logger.exception("Could not read secrets bundle")
-    return _bundle_cache["data"].get(key)
+    return _bundle_cache["data"]
+
+
+def _load_bundle_secret(key: str, refresh: bool = False) -> Optional[str]:
+    """Env var first, then the shared unibot-{env}-secrets bundle in Secret Manager (Cloud Run SA).
+    The bundle is cached 5 minutes, so rotating keys needs no redeploy. refresh=True re-reads it now
+    (at most once every 10 s)."""
+    if os.getenv(key):
+        return os.getenv(key)
+    return _load_bundle(refresh=refresh, missing_key=key).get(key)
+
+
+def _booking_api_keys(refresh: bool = False) -> list[str]:
+    keys = [
+        k.strip()
+        for k in (_load_bundle_secret("GOOGLE_CALENDAR_MCP_API_KEYS", refresh=refresh) or "").split(",")
+        if k.strip()
+    ]
+    for source in (_load_bundle(refresh=refresh), os.environ):
+        for name, val in source.items():
+            if name != _ADMIN_KEY_NAME and name.endswith(_TENANT_KEY_SUFFIX) and isinstance(val, str) and val.strip():
+                keys.append(val.strip())
+    return keys
 
 
 def _check_api_key(headers) -> None:
@@ -64,12 +90,25 @@ def _check_api_key(headers) -> None:
     A key added to the bundle a moment ago works at once: an unknown key triggers one (rate-limited) re-read."""
     given = headers.get("x-api-key", "")
     for refresh in (False, True):
-        allowed = [k.strip() for k in (_load_bundle_secret("GOOGLE_CALENDAR_MCP_API_KEYS", refresh=refresh) or "").split(",") if k.strip()]
-        if not allowed:
+        allowed = _booking_api_keys(refresh=refresh)
+        if not allowed and refresh:
             raise Exception("Server is not configured for booking (no GOOGLE_CALENDAR_MCP_API_KEYS).")
-        if given and any(hmac.compare_digest(given, k) for k in allowed):
+        if given and any(_const_eq(given, k) for k in allowed):
             return
     raise Exception("Unauthorized: missing or invalid X-Api-Key.")
+
+
+def _check_admin_key(headers) -> Optional[tuple[int, dict]]:
+    """Verify X-Api-Key against GOOGLE_CALENDAR_ADMIN_API_KEY (never accepts tenant booking keys)."""
+    given = headers.get("x-api-key", "")
+    expected = ""
+    for refresh in (False, True):
+        expected = (_load_bundle_secret(_ADMIN_KEY_NAME, refresh=refresh) or "").strip()
+        if expected and given and _const_eq(given, expected):
+            return None
+    if not expected:
+        return 503, {"error": "not_configured", "message": "Management API is not configured."}
+    return 401, {"error": "unauthorized", "message": "Missing or invalid X-Api-Key."}
 
 
 def _server_credentials():
@@ -184,6 +223,17 @@ def check_setup(create_hours: bool = False) -> dict:
     cfg, svc, email = _booking_cfg.get()
     return booking.check_setup(svc, cfg, email, create_hours=create_hours)
 
+
+def _manage_service():
+    creds = _server_credentials()
+    return _build_service(creds), creds.service_account_email
+
+
+def _manage_sa_email() -> str:
+    return _server_credentials().service_account_email
+
+
+manage.register_routes(mcp, _check_admin_key, _manage_service, _manage_sa_email)
 
 app = mcp.http_app(path="/mcp", transport="streamable-http", stateless_http=True)  # stateless: survives redeploys (PR #17)
 

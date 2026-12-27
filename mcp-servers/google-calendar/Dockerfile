@@ -16,7 +16,7 @@ RUN poetry config virtualenvs.create false \
     && poetry install --without dev --no-interaction --no-ansi
 
 # Copy application code
-COPY mcp-servers/google-calendar/main.py mcp-servers/google-calendar/booking.py ./
+COPY mcp-servers/google-calendar/main.py mcp-servers/google-calendar/booking.py mcp-servers/google-calendar/manage.py ./
 
 # Expose port (default 8080 for Cloud Run)
 ENV PORT=8080
