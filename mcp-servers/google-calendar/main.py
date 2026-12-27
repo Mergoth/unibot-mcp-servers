@@ -134,7 +134,8 @@ mcp = FastMCP("unibot-google-calendar-server", middleware=[BookingMiddleware()])
 
 
 # --- Visitor booking tools (booking mode) ---
-# Calendar, hours, timezone, slot length, buffer and notice come from server-side config. The model
+# Calendar, timezone, slot length, buffer and notice come from server-side config; the bookable hours are
+# "Bookable hours" events in the calendar itself (owner edits them in Google Calendar). The model
 # only chooses a date/time among the free times we list, and can only change a booking whose id it holds.
 
 @mcp.tool
@@ -176,11 +177,12 @@ def my_bookings() -> dict:
 
 
 @mcp.tool
-def check_setup() -> dict:
+def check_setup(create_hours: bool = False) -> dict:
     """Setup check for operators (disable for the visitor agent): is the calendar shared with the service
-    account with write access, and is the config valid?"""
+    account with write access, is the config valid, and does it have a "Bookable hours" event? With
+    create_hours=true and no such event, creates it once (Monday to Friday 10:00-18:00); an existing one is left alone."""
     cfg, svc, email = _booking_cfg.get()
-    return booking.check_setup(svc, cfg, email)
+    return booking.check_setup(svc, cfg, email, create_hours=create_hours)
 
 
 app = mcp.http_app(path="/mcp", transport="streamable-http", stateless_http=True)  # stateless: survives redeploys (PR #17)

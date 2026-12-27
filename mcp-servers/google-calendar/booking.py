@@ -13,6 +13,9 @@ Design rules:
   else answers exactly like "no such booking".
 - Caps (per visitor, and total upcoming) stop one visitor or a bot from filling the calendar. The
   limit answers never mention other people or contacts.
+- Bookable hours live in the client's Google Calendar, not in config: recurring (or single) events titled
+  "Bookable hours" mark when visitors may book. The owner edits them in Google Calendar; the next message
+  sees the change. Offered times = inside those events, minus all other events. No such event = no times.
 - Visitor text is sanitised to plain text. No attendees are added (service accounts cannot
   invite people without domain-wide delegation).
 """
@@ -30,7 +33,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MARKER = "unibot_booking"
 VISITOR_KEY = "unibot_visitor"
-WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+HOURS_TITLE = "Bookable hours"
 MAX_RANGE_DAYS = 14
 UTC = timezone.utc
 
@@ -57,7 +60,6 @@ class AlreadyExists(Exception):
 class Config:
     calendar_id: str
     tz_name: str = "Europe/Madrid"
-    hours: tuple = ()  # per weekday (0=Mon): tuple of (time, time) ranges
     slot_minutes: int = 30
     buffer_minutes: int = 15
     notice_hours: float = 12
@@ -69,34 +71,6 @@ class Config:
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.tz_name)
-
-
-DEFAULT_HOURS = "mon-fri 10:00-18:00"
-
-
-def parse_hours(text: str) -> tuple:
-    """'mon-fri 10:00-18:00; sat 10:00-13:00,15:00-17:00' -> tuple of 7 tuples of (time, time)."""
-    days: list[list] = [[] for _ in range(7)]
-    for rule in filter(None, (r.strip() for r in text.lower().split(";"))):
-        m = re.fullmatch(r"([a-z]{3})(?:\s*-\s*([a-z]{3}))?\s+(.+)", rule)
-        if not m or m.group(1) not in WEEKDAYS or (m.group(2) and m.group(2) not in WEEKDAYS):
-            raise ConfigError(f"Bad working hours rule '{rule}'. Example: 'mon-fri 10:00-18:00; sat 10:00-13:00'.")
-        a = WEEKDAYS.index(m.group(1))
-        b = WEEKDAYS.index(m.group(2)) if m.group(2) else a
-        if b < a:
-            raise ConfigError(f"Bad day range in '{rule}' (use mon-fri, not fri-mon).")
-        ranges = []
-        for part in m.group(3).split(","):
-            r = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*", part)
-            if not r:
-                raise ConfigError(f"Bad time range '{part.strip()}' in '{rule}'. Use HH:MM-HH:MM.")
-            h1, m1, h2, m2 = map(int, r.groups())
-            if not (h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60) or (h1, m1) >= (h2, m2):
-                raise ConfigError(f"Invalid time range '{part.strip()}' in '{rule}'.")
-            ranges.append((time(h1, m1), time(h2, m2)))
-        for d in range(a, b + 1):
-            days[d].extend(ranges)
-    return tuple(tuple(sorted(d)) for d in days)
 
 
 def parse_config(headers: Mapping[str, str]) -> Config:
@@ -126,7 +100,6 @@ def parse_config(headers: Mapping[str, str]) -> Config:
     return Config(
         calendar_id=calendar_id,
         tz_name=tz_name,
-        hours=parse_hours(h.get("x-working-hours") or DEFAULT_HOURS),
         slot_minutes=num("x-slot-minutes", 30, int, 5, 480),
         buffer_minutes=num("x-buffer-minutes", 15, int, 0, 240),
         notice_hours=num("x-min-notice-hours", 12, float, 0, 24 * 60),
@@ -186,19 +159,22 @@ def _local(cfg: Config, d: date, t: time) -> Optional[datetime]:
     return aware if aware.astimezone(UTC).astimezone(cfg.tz).replace(tzinfo=None) == naive else None
 
 
-def grid_slots(cfg: Config, d: date) -> list[datetime]:
-    """All slot starts on a day from working hours alone (aware, in the config timezone)."""
-    out = []
-    for t0, t1 in cfg.hours[d.weekday()]:
-        cur = datetime.combine(d, t0)
-        end = datetime.combine(d, t1)
-        step = timedelta(minutes=cfg.slot_minutes)
-        while cur + step <= end:
-            s = _local(cfg, d, cur.time())
-            if s is not None:
-                out.append(s)
-            cur += step
-    return out
+Window = tuple  # (start, end) aware datetimes: when visitors may book
+
+
+def grid_slots(cfg: Config, d: date, windows: list) -> list[datetime]:
+    """All slot starts on local day d inside the bookable-hours windows (aware, in the config timezone).
+    Slots step by real time from each window start, so daylight saving changes inside a window stay correct."""
+    step = timedelta(minutes=cfg.slot_minutes)
+    out: dict = {}  # keyed by local wall-clock time: on the autumn clock change 02:30 happens twice, offer it once
+    for ws, we in windows:
+        s = ws.astimezone(UTC)
+        while s + step <= we:
+            loc = s.astimezone(cfg.tz)
+            if loc.date() == d and loc.replace(tzinfo=None) not in out:
+                out[loc.replace(tzinfo=None)] = loc
+            s += step
+    return [out[k] for k in sorted(out)]
 
 
 def is_free(cfg: Config, start: datetime, busy: list[Busy], now: datetime) -> bool:
@@ -209,8 +185,8 @@ def is_free(cfg: Config, start: datetime, busy: list[Busy], now: datetime) -> bo
     return not any(b.start < hi and b.end > lo for b in busy)
 
 
-def free_slots(cfg: Config, d: date, busy: list[Busy], now: datetime) -> list[datetime]:
-    return [s for s in grid_slots(cfg, d) if is_free(cfg, s, busy, now)]
+def free_slots(cfg: Config, d: date, windows: list, busy: list[Busy], now: datetime) -> list[datetime]:
+    return [s for s in grid_slots(cfg, d, windows) if is_free(cfg, s, busy, now)]
 
 
 def day_window(cfg: Config, d: date, days: int = 1) -> tuple[datetime, datetime]:
@@ -239,6 +215,35 @@ def make_event_id(secret: bytes, calendar_id: str, start: datetime, name: str, c
 def visitor_hash(secret: bytes, calendar_id: str, visitor: str) -> str:
     """Stored on the event instead of the raw visitor id: ties a booking to the visitor who made it."""
     return hmac.new(secret, f"visitor|{calendar_id}|{visitor}".encode(), hashlib.sha256).hexdigest()[:24]
+
+
+# --------------------------------------------------------------------------- hours events
+
+@dataclass(frozen=True)
+class Schedule:
+    windows: list  # bookable-hours windows, aware (start, end)
+    busy: list     # everything else
+
+
+def is_hours_event(e: dict) -> bool:
+    """A timed, live "Bookable hours" event that is not one of our bookings. Title match ignores case and spaces."""
+    return (e.get("status") != "cancelled" and "dateTime" in e.get("start", {})
+            and (e.get("summary") or "").strip().casefold() == HOURS_TITLE.casefold()
+            and e.get("extendedProperties", {}).get("private", {}).get(MARKER) != "1")
+
+
+def schedule_from_events(events: list, tz: ZoneInfo, ignore_id: str = "") -> Schedule:
+    windows, busy = [], []
+    for e in events:
+        if e.get("status") == "cancelled":
+            continue
+        if is_hours_event(e):
+            windows.append((_parse_dt(e["start"]["dateTime"], tz), _parse_dt(e["end"]["dateTime"], tz)))
+        elif e.get("transparency") != "transparent" and e["id"] != ignore_id:
+            busy.append(Busy(e["id"], _parse_dt(e["start"].get("dateTime") or e["start"]["date"], tz),
+                             _parse_dt(e["end"].get("dateTime") or e["end"]["date"], tz),
+                             _parse_dt(e.get("created", "1970-01-01T00:00:00Z"), tz)))
+    return Schedule(windows, busy)
 
 
 # --------------------------------------------------------------------------- Google I/O
@@ -271,22 +276,28 @@ class GoogleCalendar:
         except (socket.timeout, TimeoutError, OSError, httplib2.HttpLib2Error) as e:
             raise CalendarUnavailable(f"Google Calendar did not answer ({type(e).__name__}).")
 
-    def busy(self, tmin: datetime, tmax: datetime, ignore_id: str = "") -> list[Busy]:
-        out, token = [], None
+    def schedule(self, tmin: datetime, tmax: datetime, ignore_id: str = "") -> "Schedule":
+        """Bookable-hours windows and busy events in [tmin, tmax] from ONE read of the calendar."""
+        events, token = [], None
         while True:
             res = self._run(self.svc.events().list(
                 calendarId=self.cid, timeMin=tmin.isoformat(), timeMax=tmax.isoformat(), singleEvents=True,
                 showDeleted=False, maxResults=250, pageToken=token,
-                fields="nextPageToken,items(id,status,transparency,start,end,created)"))
-            for e in res.get("items", []):
-                if e.get("status") == "cancelled" or e.get("transparency") == "transparent" or e["id"] == ignore_id:
-                    continue
-                out.append(Busy(e["id"], _parse_dt(e["start"].get("dateTime") or e["start"]["date"], self.tz),
-                                _parse_dt(e["end"].get("dateTime") or e["end"]["date"], self.tz),
-                                _parse_dt(e.get("created", "1970-01-01T00:00:00Z"), self.tz)))
+                fields="nextPageToken,items(id,status,summary,transparency,start,end,created,extendedProperties)"))
+            events += res.get("items", [])
             token = res.get("nextPageToken")
             if not token:
-                return out
+                return schedule_from_events(events, self.tz, ignore_id)
+
+    def busy(self, tmin: datetime, tmax: datetime, ignore_id: str = "") -> list[Busy]:
+        return self.schedule(tmin, tmax, ignore_id).busy
+
+    def has_hours(self, tmin: datetime) -> bool:
+        """Is there any current or future bookable-hours event (recurring or single)? Cheap yes/no."""
+        res = self._run(self.svc.events().list(
+            calendarId=self.cid, timeMin=tmin.isoformat(), singleEvents=False, showDeleted=False, maxResults=50,
+            q=HOURS_TITLE, fields="items(status,summary,start,extendedProperties)"))
+        return any(is_hours_event(e) for e in res.get("items", []))
 
     def upcoming(self, key: str, value: str, tmin: datetime) -> list[str]:
         """Ids of future, non-cancelled bookings of ours with private property key=value."""
@@ -345,12 +356,12 @@ class Booker:
         d0 = max(near, now.astimezone(self.cfg.tz).date())
         lo, hi = day_window(self.cfg, d0, 14)
         try:
-            busy = self.cal.busy(lo, hi)
+            sch = self.cal.schedule(lo, hi)
         except CalendarUnavailable:
             return []
         for i in range(14):
             d = d0 + timedelta(days=i)
-            f = free_slots(self.cfg, d, busy, now)
+            f = free_slots(self.cfg, d, sch.windows, sch.busy, now)
             if f:
                 out.append(fmt_slot_day(self.cfg, d, f[:3]))
             if len(out) >= n:
@@ -392,13 +403,17 @@ class Booker:
         d1 = min(d1, d0 + timedelta(days=MAX_RANGE_DAYS - 1))
         lo, hi = day_window(self.cfg, d0, (d1 - d0).days + 1)
         try:
-            busy = self.cal.busy(lo, hi)
+            sch = self.cal.schedule(lo, hi)
+            if not sch.windows and not self.cal.has_hours(now):
+                return {"status": "no_hours", "booked": False,
+                        "message": "Online booking is not available right now (no bookable hours are set). Tell the visitor politely "
+                                   "and offer to take their contact details for the team. Do not retry."}
         except CalendarUnavailable as e:
             return _err(f"Could not read availability: {e} Tell the visitor you cannot check times right now.")
         days = []
         for i in range((d1 - d0).days + 1):
             d = d0 + timedelta(days=i)
-            f = free_slots(self.cfg, d, busy, now)
+            f = free_slots(self.cfg, d, sch.windows, sch.busy, now)
             if f:
                 days.append(fmt_slot_day(self.cfg, d, f))
         return {"status": "ok", "timezone": self.cfg.tz_name, "slot_minutes": self.cfg.slot_minutes,
@@ -446,11 +461,12 @@ class Booker:
                                    "To change one, use reschedule_booking or cancel_booking with its booking reference. Do not book again."}
             d = start.astimezone(self.cfg.tz).date()
             lo, hi = day_window(self.cfg, d)
-            grid = start in grid_slots(self.cfg, d)
-            if not (grid and is_free(self.cfg, start, self.cal.busy(lo, hi), self.clock())):
+            sch = self.cal.schedule(lo, hi)
+            grid = start in grid_slots(self.cfg, d, sch.windows)
+            if not (grid and is_free(self.cfg, start, sch.busy, self.clock())):
                 return {"status": "slot_taken" if grid else "invalid_slot", "booked": False,
                         "message": ("That time is no longer free." if grid else
-                                    "That time is not an offered slot (outside hours, too soon or too far ahead)."),
+                                    "That time is not an offered slot (outside the bookable hours, too soon or too far ahead)."),
                         "alternatives": self._alternatives(d)}
             body = {
                 "id": eid,
@@ -509,8 +525,9 @@ class Booker:
                 return self._view(ev, "booked")
             d = start.astimezone(self.cfg.tz).date()
             lo, hi = day_window(self.cfg, d)
-            grid = start in grid_slots(self.cfg, d)
-            if not (grid and is_free(self.cfg, start, self.cal.busy(lo, hi, ignore_id=ev["id"]), self.clock())):
+            sch = self.cal.schedule(lo, hi, ignore_id=ev["id"])
+            grid = start in grid_slots(self.cfg, d, sch.windows)
+            if not (grid and is_free(self.cfg, start, sch.busy, self.clock())):
                 return {"status": "slot_taken" if grid else "invalid_slot", "booked": False,
                         "message": "That time is not available. The old booking is unchanged.",
                         "alternatives": self._alternatives(d)}
@@ -543,8 +560,23 @@ class Booker:
 
 # --------------------------------------------------------------------------- setup check
 
-def check_setup(service, cfg: Config, sa_email: str) -> dict:
-    """Tell us exactly what is wrong with a client's calendar setup. Used by ops, not the visitor agent."""
+def _default_hours_event(cfg: Config, now: datetime) -> dict:
+    d = now.astimezone(cfg.tz).date() + timedelta(days=1)
+    while d.weekday() > 4:
+        d += timedelta(days=1)
+    return {"summary": HOURS_TITLE,
+            "description": "Visitors can book online only inside this event. Edit, move or delete single days freely; "
+                           "add more events with this exact title for other hours. Changes apply to the next chat message.",
+            "start": {"dateTime": f"{d.isoformat()}T10:00:00", "timeZone": cfg.tz_name},
+            "end": {"dateTime": f"{d.isoformat()}T18:00:00", "timeZone": cfg.tz_name},
+            "recurrence": ["RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"],
+            "transparency": "transparent", "reminders": {"useDefault": False}}
+
+
+def check_setup(service, cfg: Config, sa_email: str, create_hours: bool = False,
+                clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> dict:
+    """Tell us exactly what is wrong with a client's calendar setup. Used by ops, not the visitor agent.
+    create_hours=True adds the default "Bookable hours" event (Mon-Fri 10:00-18:00) once, only if the calendar has none."""
     from googleapiclient.errors import HttpError
     checks: list[dict] = []
 
@@ -576,5 +608,20 @@ def check_setup(service, cfg: Config, sa_email: str) -> dict:
         else:
             add("write access", False, f"The service account has '{role}' access (read-only). Change the share to 'Make changes to events' for {sa_email}.")
         add("timezone", True, f"Calendar timezone is {cal.get('timeZone', '?')}; bookings use {cfg.tz_name}.")
+        gc = GoogleCalendar(service, cfg.calendar_id, cfg.tz)
+        try:
+            has = gc.has_hours(clock())
+            if not has and create_hours and role in ("owner", "writer"):
+                gc.insert(_default_hours_event(cfg, clock()))
+                has = True
+                add("bookable hours", True, f"Created '{HOURS_TITLE}': Monday to Friday 10:00-18:00 {cfg.tz_name}. Edit it in Google Calendar.")
+            elif has:
+                add("bookable hours", True)
+            else:
+                add("bookable hours", False,
+                    f"No '{HOURS_TITLE}' event in the calendar, so no times are offered. Create a (recurring) event with exactly "
+                    f"that title for the hours visitors may book, e.g. Monday to Friday 10:00-18:00.")
+        except CalendarUnavailable as e:
+            add("bookable hours", False, f"Could not read the calendar: {e}")
     ok = all(c["ok"] for c in checks)
     return {"ok": ok, "service_account": sa_email, "calendar_id": cfg.calendar_id, "checks": checks}

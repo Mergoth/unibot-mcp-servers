@@ -14,9 +14,15 @@ Service account (one per environment, Cloud Run runtime identity of `google-cale
 
 1. Google Calendar > the calendar you want bookings in (a **dedicated calendar** is best: Settings > Add calendar > Create new) > *Settings and sharing*.
 2. *Share with specific people* > add the service account email above > permission **Make changes to events** (not "See all event details").
-3. *Integrate calendar* > copy the **Calendar ID** and send it to us. Also tell us: working days and hours, timezone, slot length.
+3. *Integrate calendar* > copy the **Calendar ID** and send it to us. Also tell us: timezone, slot length.
 
-Everything already in that calendar blocks those times. Visitors never see titles, attendees or details of existing events.
+**Bookable hours are set in the calendar, not in config.** A recurring event titled exactly `Bookable hours` (case ignored; must be a timed event, not all-day) marks when visitors may book. The setup script creates one once, Monday to Friday 10:00-18:00 in the business timezone, if the calendar has none; an existing one is never touched. The owner then changes hours in Google Calendar, and the next chat message sees it (no setup run, no deploy):
+- change the time or days of the recurring event, or edit/move/delete a single day (holiday = delete that day);
+- several such events are fine (e.g. a morning and an afternoon window, or Saturday mornings);
+- the event is never busy time, and visitors cannot see, move or cancel it. Offered times = inside these events, minus every other event, with the slot length, buffer and minimum notice.
+No `Bookable hours` event = no times are offered; the agent says online booking is not available and offers to take contact details, and `check_setup` reports it.
+
+Everything else already in that calendar blocks those times. Visitors never see titles, attendees or details of existing events.
 
 ## For us (one command, about a minute)
 
@@ -25,18 +31,18 @@ The agent side lives in the unibot repo (`Mergoth/vlaid-unibot`): `scripts/setup
 ```bash
 python scripts/setup_calendar_agent.py --env test --tenant <tenant> --agent <agent> \
     --calendar-id "<id from the client>" \
-    [--hours "mon-fri 10:00-18:00; sat 10:00-13:00"] [--timezone Europe/Madrid] \
+    [--timezone Europe/Madrid] \
     [--slot-minutes 30] [--buffer-minutes 15] [--notice-hours 12] [--title "Consultation"] \
     [--max-per-visitor 2] [--max-upcoming 30] [--create-key]
 ```
 
-It runs the setup check first. If the calendar is not ready (not shared, read-only, wrong ID, bad hours) it prints what to fix and changes nothing. Otherwise it creates or updates the tenant's calendar MCP server entry, adds the booking prompt block to the agent (replacing an older copy), turns off the operator-only `check_setup` tool, and prints `READY`. Safe to re-run: the entry and the block are replaced, never duplicated. Settings you leave out use the server defaults. `--remove` undoes it. Changes apply on the next chat message, no redeploy.
+It runs the setup check first. If the calendar is not ready (not shared, read-only, wrong ID) it prints what to fix and changes nothing. Otherwise it creates or updates the tenant's calendar MCP server entry, adds the booking prompt block to the agent (replacing an older copy), turns off the operator-only `check_setup` tool, and prints `READY`. Safe to re-run: the entry and the block are replaced, never duplicated. Settings you leave out use the server defaults. `--remove` undoes it. Changes apply on the next chat message, no redeploy.
 
 Things to know:
 - A tenant has one calendar (tool names would clash otherwise), so agents of one tenant share it. One tenant per client.
 - `--create-key` makes the tenant's `<TENANT>_CALENDAR_MCP_API_KEY` in the secrets bundle and allows it on the server. Keep one key per client.
 - The entry sends `X-Unibot-User-Id` (unibot's `forward_user_identity`), which ties each booking to the chat visitor.
-- The entry it writes looks like this (the calendar and hours are the only per-client values):
+- The entry it writes looks like this (the calendar is the only per-client value):
 
   ```yaml
   transport: streamable_http
@@ -47,7 +53,6 @@ Things to know:
     X-Api-Key: "gsm://CALENDAR_MCP_API_KEY"   # tenant-scoped secret, listed in the server's GOOGLE_CALENDAR_MCP_API_KEYS
     X-Calendar-Id: "<calendar id from the client>"
     X-Timezone: "Europe/Madrid"            # default Europe/Madrid
-    X-Working-Hours: "mon-fri 10:00-18:00" # "mon-fri 09:00-13:00,15:00-18:00; sat 10:00-12:00"
     X-Slot-Minutes: "30"                   # default 30
     X-Buffer-Minutes: "15"                 # gap kept around every event, default 15
     X-Min-Notice-Hours: "12"               # default 12
@@ -67,7 +72,8 @@ CALENDAR_MCP_API_KEY=... poetry run python scripts/check_calendar_setup.py --url
 |---|---|
 | `Calendar not found or not shared` | Wrong ID, or not shared with the service account email. |
 | `read-only` | Shared as "See all event details"; change to **Make changes to events**. |
-| `Unknown timezone` / `Bad working hours` | Fix the value. |
+| `Unknown timezone` | Fix the value. |
+| `bookable hours` not ok | The calendar has no `Bookable hours` event: no times are offered until one exists (see below). |
 
 The prompt block is `scripts/calendar_booking_prompt.txt` in the unibot repo: offer slots, confirm with an explicit yes before booking, rescheduling or cancelling, show the booking reference, never book again to change something, reveal nothing about anyone else.
 

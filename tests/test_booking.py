@@ -1,7 +1,8 @@
 """Unit tests for the visitor booking logic (slots, daylight saving, conflicts, idempotency, privacy)."""
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,11 +20,47 @@ def cfg(**kw):
 class FakeCalendar:
     """In-memory stand-in for GoogleCalendar. Events are stored like Google returns them."""
 
-    def __init__(self):
+    def __init__(self, hours=True):
         self.events: dict[str, dict] = {}
         self.n = 0
         self.fail = None
         self.before_insert = None  # hook to simulate another visitor winning a race
+        if hours:  # like a client calendar with a recurring Mon-Fri 10:00-18:00 "Bookable hours" event
+            self.add_hours(date(2026, 3, 1), date(2026, 12, 31), "10:00", "18:00")
+
+    def add_hours(self, d0, d1, t0, t1, days=range(5), tag="h", tz="Europe/Madrid"):
+        """One expanded 'Bookable hours' instance per matching local day (what Google gives with singleEvents)."""
+        d = d0
+        while d <= d1:
+            if d.weekday() in days:
+                s0 = datetime.combine(d, datetime.strptime(t0, "%H:%M").time(), tzinfo=ZoneInfo(tz))
+                s1 = datetime.combine(d, datetime.strptime(t1, "%H:%M").time(), tzinfo=ZoneInfo(tz))
+                eid = f"{tag}-{d.isoformat()}-{t0}"
+                self.events[eid] = {"id": eid, "status": "confirmed", "summary": "Bookable hours", "created": NOW.isoformat(),
+                                    "start": {"dateTime": s0.isoformat()}, "end": {"dateTime": s1.isoformat()}}
+            d += timedelta(days=1)
+
+    @property
+    def bookings(self):
+        return {k: v for k, v in self.events.items() if v.get("summary") != "Bookable hours"}
+
+    def clear_hours(self):
+        self.events = {k: v for k, v in self.events.items() if not b.is_hours_event(v)}
+
+    def delete_hours_day(self, day):
+        for e in self.events.values():
+            if b.is_hours_event(e) and e["start"]["dateTime"].startswith(day):
+                e["status"] = "cancelled"
+
+    def has_hours(self, tmin):
+        self._guard()
+        return any(b.is_hours_event(e) for e in self.events.values())
+
+    def schedule(self, tmin, tmax, ignore_id=""):
+        self._guard()
+        evs = [e for e in self.events.values() if e["status"] != "cancelled"
+               and datetime.fromisoformat(e["start"]["dateTime"]) < tmax and datetime.fromisoformat(e["end"]["dateTime"]) > tmin]
+        return b.schedule_from_events(evs, ZoneInfo("Europe/Madrid"), ignore_id)
 
     def _guard(self):
         if self.fail:
@@ -36,15 +73,7 @@ class FakeCalendar:
                             "created": (created or NOW - timedelta(days=1)).isoformat(), **extra}
 
     def busy(self, tmin, tmax, ignore_id=""):
-        self._guard()
-        out = []
-        for e in self.events.values():
-            if e["status"] == "cancelled" or e["id"] == ignore_id or e.get("transparency") == "transparent":
-                continue
-            s, en = (datetime.fromisoformat(e[k]["dateTime"]) for k in ("start", "end"))
-            if s < tmax and en > tmin:
-                out.append(b.Busy(e["id"], s, en, datetime.fromisoformat(e["created"])))
-        return out
+        return self.schedule(tmin, tmax, ignore_id).busy
 
     def upcoming(self, key, value, tmin):
         self._guard()
@@ -110,11 +139,10 @@ def local(day, hhmm, tz_name="Europe/Madrid"):
 def test_defaults():
     c = cfg()
     assert (c.tz_name, c.slot_minutes, c.buffer_minutes, c.notice_hours) == ("Europe/Madrid", 30, 15, 12)
-    assert all(len(c.hours[d]) == 1 for d in range(5)) and not c.hours[5] and not c.hours[6]
+    assert not hasattr(c, "hours")  # hours live in the calendar, not in config
 
 
-@pytest.mark.parametrize("hdrs", [{"X-Timezone": "Mars/Base"}, {"X-Working-Hours": "mon 18:00-10:00"},
-                                  {"X-Working-Hours": "funday 10:00-12:00"}, {"X-Slot-Minutes": "abc"}])
+@pytest.mark.parametrize("hdrs", [{"X-Timezone": "Mars/Base"}, {"X-Slot-Minutes": "abc"}])
 def test_bad_config_is_explained(hdrs):
     with pytest.raises(b.ConfigError):
         cfg(**hdrs)
@@ -125,9 +153,8 @@ def test_missing_calendar_id():
         b.parse_config({})
 
 
-def test_custom_hours():
-    c = cfg(**{"X-Working-Hours": "mon-fri 09:00-13:00,15:00-17:00; sat 10:00-12:00"})
-    assert len(c.hours[0]) == 2 and len(c.hours[5]) == 1
+def test_working_hours_header_is_ignored():
+    assert cfg(**{"X-Working-Hours": "sat 10:00-12:00"}).calendar_id == "cal@x"
 
 
 # ---- slots ----
@@ -142,7 +169,9 @@ def test_slots_respect_hours_weekends_and_notice(cal):
 
 def test_notice_boundary(cal):
     # NOW is 09:00 Madrid. 12h notice -> first possible start 21:00 local; custom hours open late.
-    r = booker(cal, **{"X-Working-Hours": "fri 20:00-23:00"}).slots("2026-03-20", "2026-03-20")
+    cal.clear_hours()
+    cal.add_hours(date(2026, 3, 20), date(2026, 3, 20), "20:00", "23:00")
+    r = booker(cal).slots("2026-03-20", "2026-03-20")
     assert r["days"][0]["times"] == ["21:00", "21:30", "22:00", "22:30"]
 
 
@@ -176,31 +205,50 @@ def test_max_days_ahead(cal):
 
 # ---- daylight saving ----
 
+def _grid(cal, c, day):
+    d = date.fromisoformat(day)
+    lo, hi = b.day_window(c, d)
+    return b.grid_slots(c, d, cal.schedule(lo, hi).windows)
+
+
 def test_dst_offsets_follow_the_calendar_not_a_fixed_offset():
-    c = cfg(**{"X-Working-Hours": "mon-sun 10:00-11:00"})
-    winter = b.grid_slots(c, local("2026-03-28", "00:00").date())[0]
-    summer = b.grid_slots(c, local("2026-03-30", "00:00").date())[0]
+    cal = FakeCalendar(hours=False)
+    cal.add_hours(date(2026, 3, 28), date(2026, 3, 30), "10:00", "11:00", days=range(7))
+    winter = _grid(cal, cfg(), "2026-03-28")[0]
+    summer = _grid(cal, cfg(), "2026-03-30")[0]
     assert winter.utcoffset() == timedelta(hours=1) and summer.utcoffset() == timedelta(hours=2)
     assert winter.astimezone(UTC).hour == 9 and summer.astimezone(UTC).hour == 8  # same local 10:00
 
 
 def test_dst_gap_skips_nonexistent_times_and_keeps_real_length():
-    c = cfg(**{"X-Working-Hours": "sun 01:00-04:00"})  # 2026-03-29: 02:00-03:00 does not exist
-    starts = [s.strftime("%H:%M") for s in b.grid_slots(c, local("2026-03-29", "00:00").date())]
+    cal = FakeCalendar(hours=False)  # 2026-03-29: 02:00-03:00 does not exist
+    cal.add_hours(date(2026, 3, 29), date(2026, 3, 29), "01:00", "04:00", days=range(7))
+    starts = [s.strftime("%H:%M") for s in _grid(cal, cfg(), "2026-03-29")]
     assert starts == ["01:00", "01:30", "03:00", "03:30"]
     with pytest.raises(ValueError, match="daylight"):
-        b.Booker(c, FakeCalendar(), b"s")._start("2026-03-29", "02:30")
+        b.Booker(cfg(), FakeCalendar(), b"s")._start("2026-03-29", "02:30")
 
 
 def test_dst_fall_back_day_has_one_slot_per_wall_clock_time():
-    c = cfg(**{"X-Working-Hours": "sun 02:00-04:00"})  # 2026-10-25, 02:00-03:00 happens twice
-    starts = b.grid_slots(c, local("2026-10-25", "00:00").date())
+    cal = FakeCalendar(hours=False)  # 2026-10-25, 02:00-03:00 happens twice
+    cal.add_hours(date(2026, 10, 25), date(2026, 10, 25), "02:00", "04:00", days=range(7))
+    starts = _grid(cal, cfg(), "2026-10-25")
     assert [s.strftime("%H:%M") for s in starts] == ["02:00", "02:30", "03:00", "03:30"]
 
 
+def test_clock_change_week_keeps_local_hours():
+    """Monday after the 29 Mar change: owner's 10:00-18:00 is still 10:00-18:00 local (Google expands in the event timezone)."""
+    cal = FakeCalendar()
+    r = booker(cal).slots("2026-03-27", "2026-03-31")
+    days = {d["date"]: d["times"] for d in r["days"]}
+    assert days["2026-03-27"][0] == "10:00" and days["2026-03-30"][0] == "10:00" and days["2026-03-30"][-1] == "17:30"
+
+
 def test_other_timezone():
-    c = cfg(**{"X-Timezone": "America/New_York", "X-Working-Hours": "mon 09:00-10:00"})
-    s = b.grid_slots(c, local("2026-03-23", "00:00").date())[0]
+    cal = FakeCalendar(hours=False)
+    cal.add_hours(date(2026, 3, 23), date(2026, 3, 23), "09:00", "10:00", days=range(7), tz="America/New_York")
+    c = cfg(**{"X-Timezone": "America/New_York"})
+    s = _grid(cal, c, "2026-03-23")[0]
     assert s.astimezone(UTC).hour == 13  # EDT, UTC-4 already (US changed on 8 Mar)
 
 
@@ -223,14 +271,14 @@ def test_book_validates_input(cal):
     assert bk.book("2026-03-23", "10:00", "", "ana@example.com")["status"] == "invalid"
     assert bk.book("2026-03-23", "10:00", "Ana", "not a contact")["status"] == "invalid"
     assert bk.book("tomorrow", "10:00", "Ana", "ana@example.com")["status"] == "invalid"
-    assert not cal.events
+    assert not cal.bookings
 
 
 @pytest.mark.parametrize("day,at", [("2026-03-23", "10:10"), ("2026-03-23", "09:30"), ("2026-03-23", "18:00"),
                                     ("2026-03-21", "10:00"), ("2026-03-20", "10:00"), ("2026-03-18", "10:00")])
 def test_book_rejects_non_offered_slots(cal, day, at):
     r = booker(cal).book(day, at, "Ana", "ana@example.com")
-    assert not r["booked"] and r["status"] in ("invalid_slot", "slot_taken") and not cal.events
+    assert not r["booked"] and r["status"] in ("invalid_slot", "slot_taken") and not cal.bookings
 
 
 def test_retry_is_idempotent(cal):
@@ -238,7 +286,7 @@ def test_retry_is_idempotent(cal):
     a = bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")
     c = bk.book("2026-03-23", "10:00", "Ana", "ANA@example.com")
     assert a["booking_id"] == c["booking_id"] and a["status"] == c["status"] == "booked"
-    assert len(cal.events) == 1
+    assert len(cal.bookings) == 1
 
 
 def test_per_visitor_cap_then_free_again_after_cancel(cal):
@@ -247,7 +295,7 @@ def test_per_visitor_cap_then_free_again_after_cancel(cal):
     third = bk.book("2026-03-25", "10:00", "Ana", "ana@example.com")
     assert third["status"] == "limit_reached" and not third["booked"]
     assert not any(i in str(third) for i in ids)
-    assert len([e for e in cal.events.values() if e["status"] != "cancelled"]) == 2
+    assert len([e for e in cal.bookings.values() if e["status"] != "cancelled"]) == 2
     assert bk.cancel(ids[0])["cancelled"]
     assert bk.book("2026-03-25", "10:00", "Ana", "ana@example.com")["status"] == "booked"
 
@@ -256,7 +304,7 @@ def test_total_cap_stops_a_bot_with_many_identities(cal):
     for i in range(3):
         assert booker(cal, f"bot-{i}", **{"X-Max-Upcoming-Bookings": "3"}).book(f"2026-03-{23 + i}", "10:00", f"Bot{i}", f"bot{i}@example.com")["booked"]
     r = booker(cal, "bot-9", **{"X-Max-Upcoming-Bookings": "3"}).book("2026-03-26", "10:00", "Bot9", "bot9@example.com")
-    assert r["status"] == "limit_reached" and not r["booked"] and len(cal.events) == 3
+    assert r["status"] == "limit_reached" and not r["booked"] and len(cal.bookings) == 3
     # a real visitor gets a polite, generic answer that mentions no one else
     assert "bot" not in r["message"].lower() and "@" not in str(r)
 
@@ -293,14 +341,14 @@ def test_no_visitor_identity_blocks_every_write(cal):
     assert bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")["status"] == "error"
     assert bk.cancel("x" * 16)["booked"] is False
     assert bk.reschedule("x" * 16, "2026-03-24", "10:00")["status"] == "error"
-    assert not cal.events and bk.slots()["status"] == "ok"  # reading free times needs no identity
+    assert not cal.bookings and bk.slots()["status"] == "ok"  # reading free times needs no identity
 
 
 def test_second_visitor_same_slot_is_offered_alternatives(cal):
     bk = booker(cal)
     bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")
     r = bk.book("2026-03-23", "10:00", "Luis", "luis@example.com")
-    assert r["status"] == "slot_taken" and not r["booked"] and len(cal.events) == 1
+    assert r["status"] == "slot_taken" and not r["booked"] and len(cal.bookings) == 1
     assert r["alternatives"] and "10:00" not in r["alternatives"][0]["times"]
 
 
@@ -320,7 +368,7 @@ def test_race_only_one_visitor_wins(cal):
         rival.book("2026-03-23", "14:00", "Ana", "ana@example.com")
     cal.before_insert = a_wins
     r = bk.book("2026-03-23", "14:00", "Luis", "luis@example.com")
-    live = [e for e in cal.events.values() if e["status"] != "cancelled"]
+    live = [e for e in cal.bookings.values() if e["status"] != "cancelled"]
     assert len(live) == 1 and "Ana" in live[0]["summary"]
     assert r["status"] == "slot_taken" and not r["booked"]
 
@@ -349,7 +397,7 @@ def test_reschedule_and_cancel_own_booking(cal):
     bid = bk.book("2026-03-23", "10:00", "Ana", "ana@example.com")["booking_id"]
     r = bk.reschedule(bid, "2026-03-24", "15:00")
     assert r["status"] == "booked" and r["date"] == "2026-03-24" and r["time"] == "15:00" and r["booking_id"] == bid
-    assert len([e for e in cal.events.values() if e["status"] != "cancelled"]) == 1
+    assert len([e for e in cal.bookings.values() if e["status"] != "cancelled"]) == 1
     assert bk.cancel(bid)["status"] == "cancelled"
     assert bk.cancel(bid)["status"] == "not_found"  # second cancel does not pretend anything changed
 
@@ -430,18 +478,42 @@ class _Req:
         return self.val
 
 
+HOURS_ITEM = {"summary": "Bookable hours", "start": {"dateTime": "2026-03-23T10:00:00+01:00"}, "status": "confirmed"}
+
+
 class _FakeSvc:
-    def __init__(self, get, insert=None):
-        self._get, self._insert = get, insert
+    def __init__(self, get, insert=None, event_items=(HOURS_ITEM,)):
+        self._get, self._insert, self.items, self.inserted = get, insert, list(event_items), []
 
     def calendarList(self):
-        return self
+        return _CalList(self)
+
+    def events(self):
+        return _Events(self)
+
+
+class _CalList:
+    def __init__(self, svc):
+        self.svc = svc
 
     def get(self, calendarId):
-        return _Req(self._get)
+        return _Req(self.svc._get)
 
     def insert(self, body):
-        return _Req(self._insert)
+        return _Req(self.svc._insert)
+
+
+class _Events:
+    def __init__(self, svc):
+        self.svc = svc
+
+    def list(self, **kw):
+        return _Req({"items": self.svc.items})
+
+    def insert(self, calendarId, body):
+        self.svc.inserted.append(body)
+        self.svc.items.append({**body, "status": "confirmed", "start": {"dateTime": body["start"]["dateTime"] + "+01:00"}})
+        return _Req({"id": "new"})
 
 
 def test_setup_check_messages():
@@ -455,6 +527,104 @@ def test_setup_check_messages():
     # shared but not yet subscribed: auto-subscribe then judge access
     sub = b.check_setup(_FakeSvc(_http_error(404), {"accessRole": "owner"}), c, "sa@x.iam")
     assert sub["ok"]
+
+
+def test_setup_check_reports_missing_hours_and_creates_them_only_when_asked():
+    c = cfg()
+    cal = {"accessRole": "owner", "timeZone": "Europe/Madrid"}
+    svc = _FakeSvc(cal, event_items=[])
+    r = b.check_setup(svc, c, "sa@x.iam")
+    assert not r["ok"] and "Bookable hours" in str(r) and not svc.inserted  # report only
+    r = b.check_setup(svc, c, "sa@x.iam", create_hours=True, clock=lambda: NOW)
+    assert r["ok"] and len(svc.inserted) == 1
+    ev = svc.inserted[0]
+    assert ev["summary"] == "Bookable hours" and ev["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"]
+    assert ev["start"] == {"dateTime": "2026-03-23T10:00:00", "timeZone": "Europe/Madrid"}  # next weekday after Fri 20 Mar... Mon 23
+    assert ev["end"]["dateTime"] == "2026-03-23T18:00:00"
+    # an existing hours event is left alone
+    b.check_setup(svc, c, "sa@x.iam", create_hours=True, clock=lambda: NOW)
+    assert len(svc.inserted) == 1
+
+
+def test_setup_check_does_not_create_hours_without_write_access():
+    svc = _FakeSvc({"accessRole": "reader"}, event_items=[])
+    r = b.check_setup(svc, cfg(), "sa@x.iam", create_hours=True)
+    assert not r["ok"] and not svc.inserted
+
+
+# ---- bookable hours live in the calendar ----
+
+def test_hours_changed_in_calendar_apply_to_next_message(cal):
+    assert booker(cal).slots("2026-03-23", "2026-03-23")["days"][0]["times"][0] == "10:00"
+    cal.clear_hours()  # owner edits the recurring event to Mon-Fri 14:00-16:00
+    cal.add_hours(date(2026, 3, 1), date(2026, 12, 31), "14:00", "16:00")
+    assert booker(cal).slots("2026-03-23", "2026-03-23")["days"][0]["times"] == ["14:00", "14:30", "15:00", "15:30"]
+    assert not booker(cal).book("2026-03-23", "10:00", "Ana", "ana@example.com")["booked"]
+    assert booker(cal).book("2026-03-23", "14:30", "Ana", "ana@example.com")["booked"]
+
+
+def test_one_day_deleted_in_calendar_is_not_offered_and_not_bookable(cal):
+    cal.delete_hours_day("2026-03-24")  # holiday: owner deletes just that day
+    r = booker(cal).slots("2026-03-23", "2026-03-25")
+    assert [d["date"] for d in r["days"]] == ["2026-03-23", "2026-03-25"]
+    refused = booker(cal).book("2026-03-24", "10:00", "Ana", "ana@example.com")
+    assert refused["status"] == "invalid_slot" and not cal.bookings
+    assert all(a["date"] != "2026-03-24" for a in refused["alternatives"])
+
+
+def test_two_windows_in_one_day(cal):
+    cal.clear_hours()
+    cal.add_hours(date(2026, 3, 23), date(2026, 3, 23), "09:00", "11:00", tag="am")
+    cal.add_hours(date(2026, 3, 23), date(2026, 3, 23), "15:00", "17:00", tag="pm")
+    times = booker(cal).slots("2026-03-23", "2026-03-23")["days"][0]["times"]
+    assert times == ["09:00", "09:30", "10:00", "10:30", "15:00", "15:30", "16:00", "16:30"]
+    assert booker(cal).book("2026-03-23", "12:00", "Ana", "ana@example.com")["status"] == "invalid_slot"
+    assert booker(cal).book("2026-03-23", "16:30", "Ana", "ana@example.com")["booked"]
+
+
+def test_slot_must_fit_inside_the_window(cal):
+    cal.clear_hours()
+    cal.add_hours(date(2026, 3, 23), date(2026, 3, 23), "10:00", "10:45")
+    assert booker(cal).slots("2026-03-23", "2026-03-23")["days"][0]["times"] == ["10:00"]
+
+
+def test_other_events_still_block_inside_hours(cal):
+    cal.add_foreign("o1", local("2026-03-23", "11:00"), local("2026-03-23", "12:00"))
+    times = booker(cal).slots("2026-03-23", "2026-03-23")["days"][0]["times"]
+    assert "10:00" in times and "11:00" not in times and "12:00" not in times and "12:30" in times
+
+
+def test_no_hours_event_means_no_times_and_a_clear_message():
+    cal = FakeCalendar(hours=False)
+    r = booker(cal).slots("2026-03-23", "2026-03-30")
+    assert r["status"] == "no_hours" and "days" not in r and "contact details" in r["message"]
+    assert not booker(cal).book("2026-03-23", "10:00", "Ana", "ana@example.com")["booked"] and not cal.bookings
+
+
+def test_hours_exist_but_none_in_range_is_not_the_no_hours_state(cal):
+    cal.clear_hours()
+    cal.add_hours(date(2026, 6, 1), date(2026, 6, 5), "10:00", "12:00")
+    r = booker(cal).slots("2026-03-23", "2026-03-30")
+    assert r["status"] == "ok" and r["days"] == []
+
+
+def test_hours_event_is_not_busy_and_not_touchable_by_visitors(cal):
+    sch = cal.schedule(local("2026-03-23", "00:00"), local("2026-03-24", "00:00"))
+    assert len(sch.windows) == 1 and not sch.busy
+    hid = "h-2026-03-23-10:00"
+    bk = booker(cal)
+    assert bk.cancel(hid)["status"] == "not_found"
+    assert bk.reschedule(hid, "2026-03-24", "10:00")["status"] == "not_found"
+    assert cal.events[hid]["status"] == "confirmed" and "Bookable" not in str(bk.mine())
+    assert "Bookable" not in str(bk.slots("2026-03-23", "2026-03-23"))
+
+
+def test_a_booking_titled_like_the_hours_event_does_not_count_as_hours():
+    ev = {"id": "x", "status": "confirmed", "summary": "Bookable hours", "start": {"dateTime": "2026-03-23T10:00:00+01:00"},
+          "end": {"dateTime": "2026-03-23T11:00:00+01:00"}, "extendedProperties": {"private": {b.MARKER: "1"}}}
+    assert not b.is_hours_event(ev)
+    assert b.is_hours_event({**ev, "extendedProperties": {}, "summary": "  bookable HOURS "})
+    assert not b.is_hours_event({**ev, "extendedProperties": {}, "start": {"date": "2026-03-23"}})  # all-day: ignored
 
 
 def test_my_bookings_lists_only_this_visitors_upcoming_bookings():
