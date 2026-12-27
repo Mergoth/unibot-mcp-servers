@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -357,7 +358,7 @@ def register_routes(
                 for e in raw_share:
                     validate_email(e)
             svc, sa_email = get_service()
-            result = create_calendar(svc, sa_email, body.get("name"), body.get("timezone"), raw_share)
+            result = await run_in_threadpool(create_calendar, svc, sa_email, body.get("name"), body.get("timezone"), raw_share)
             return JSONResponse(result, status_code=201)
         except ManageError as e:
             return _json_error(e.status, e.code, e.message)
@@ -374,7 +375,7 @@ def register_routes(
             if tz_param:
                 validate_timezone(tz_param)
             svc, sa_email = get_service()
-            result = get_calendar(svc, sa_email, calendar_id, tz_param=tz_param)
+            result = await run_in_threadpool(get_calendar, svc, sa_email, calendar_id, tz_param)
             return JSONResponse(result)
         except ManageError as e:
             return _json_error(e.status, e.code, e.message)
@@ -394,7 +395,7 @@ def register_routes(
             if body.get("role") not in VALID_ROLES:
                 raise ManageError(400, "invalid_role", "role must be 'writer' or 'owner'.")
             svc, _ = get_service()
-            result = add_access(svc, calendar_id, body.get("email"), body.get("role"))
+            result = await run_in_threadpool(add_access, svc, calendar_id, body.get("email"), body.get("role"))
             return JSONResponse(result)
         except ManageError as e:
             return _json_error(e.status, e.code, e.message)
@@ -410,7 +411,7 @@ def register_routes(
         try:
             validate_email(email)
             svc, sa_email = get_service()
-            result = remove_access(svc, sa_email, calendar_id, email)
+            result = await run_in_threadpool(remove_access, svc, sa_email, calendar_id, email)
             return JSONResponse(result)
         except ManageError as e:
             return _json_error(e.status, e.code, e.message)
@@ -424,7 +425,7 @@ def register_routes(
         calendar_id = request.path_params["calendar_id"]
         try:
             svc, _ = get_service()
-            delete_managed_calendar(svc, calendar_id)
+            await run_in_threadpool(delete_managed_calendar, svc, calendar_id)
             return Response(status_code=204)
         except ManageError as e:
             return _json_error(e.status, e.code, e.message)
