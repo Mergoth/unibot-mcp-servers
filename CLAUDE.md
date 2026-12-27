@@ -17,8 +17,8 @@ poetry run pytest tests/test_google_calendar_mcp.py
 # Run a single test
 poetry run pytest tests/test_echo_server.py::test_echo_tool
 
-# Run Google Calendar server locally (SSE)
-fastmcp run mcp-servers/google-calendar/main.py:mcp --transport sse
+# Run Google Calendar server locally (streamable HTTP on :8080, needs GOOGLE_CALENDAR_SA_KEY + GOOGLE_CALENDAR_MCP_API_KEYS)
+(cd mcp-servers/google-calendar && python main.py)
 
 # Run Google Calendar server locally (stdio)
 fastmcp run mcp-servers/google-calendar/main.py:mcp --transport stdio
@@ -35,11 +35,10 @@ This is a Python monorepo (Poetry) containing MCP servers for the UniBot project
 - Intended for local/testing use
 - Handlers are exported as standalone async functions (`list_resources()`, `call_tool()`, etc.) alongside the decorated versions — this is required for unit testability
 
-**FastMCP (SSE / Cloud Run)** — `mcp-servers/google-calendar/main.py`
-- Uses `fastmcp` with SSE transport, deployed to Google Cloud Run on port 8080
-- Custom `GoogleAuthMiddleware` validates the `X-Google-Service-Account` HTTP header (Base64-encoded Service Account JSON) per request; returns 401 if missing/invalid
-- Tools receive a `ctx` (FastMCP context) from which the per-request Google API client is retrieved
-- `mcp.run()` is used as the entrypoint for both local and Cloud Run execution
+**FastMCP (streamable HTTP / Cloud Run)** — `mcp-servers/google-calendar/main.py` + `booking.py`
+- Visitor booking tools (`get_available_slots`, `book_slot`, `reschedule_booking`, `cancel_booking`, `check_setup`), stateless `/mcp` on port 8080, run with `python main.py`
+- `BookingMiddleware` requires `X-Api-Key` (fail-closed) and builds per-request config from `X-Calendar-Id` etc. headers; visitor identity comes from `X-Unibot-User-Id`
+- Logic is pure and unit-tested in `booking.py` (see `docs/google-calendar-booking.md`)
 
 ### Infrastructure
 
