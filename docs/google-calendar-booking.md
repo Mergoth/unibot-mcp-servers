@@ -86,8 +86,20 @@ The prompt block is `scripts/calendar_booking_prompt.txt` in the unibot repo: of
 - **Visitors are anonymous and isolated.** Every booking is tied to the chat visitor (a hash of unibot's visitor id, never stored raw). Reschedule and cancel need the booking reference *and* the same visitor; for anyone else the answer is exactly "no such booking". The reference is also derived from the visitor, so typing somebody's name, email or phone (even with the exact slot) gives a different reference, never theirs, and says nothing about whether they have a booking. Events the owner created are untouchable. A chat without a visitor id cannot book.
 - **Caps** so one visitor or a bot cannot fill the calendar: `X-Max-Bookings-Per-Visitor` (default 2) and `X-Max-Upcoming-Bookings` (default 30, whole calendar). Both answer `limit_reached` with no information about other people. A bot that rotates identities is stopped by the total cap; the owner then sees the calendar fill with obvious junk and can delete it.
 - **No invitations.** A service account cannot add attendees (or send invitation emails) unless the client's Google Workspace admin grants domain-wide delegation. So the visitor gets no calendar invite; the owner sees the event in the shared calendar. Send a confirmation by email/WhatsApp from the agent flow (e.g. Resend, as save-lead does) if the visitor needs one.
-- Every booking-mode call needs `X-Api-Key` matching one of the comma-separated `GOOGLE_CALENDAR_MCP_API_KEYS` in the server's secret bundle (one key per client; rotate by adding the new one, switching the client, removing the old). Without it anyone who knew a calendar ID (a primary calendar's ID is the owner's email) could book through the public endpoint.
+- Every booking-mode call needs `X-Api-Key` matching either an entry in the comma-separated `GOOGLE_CALENDAR_MCP_API_KEYS` or any secret in the bundle whose name ends with `_CALENDAR_MCP_API_KEY` (one key per client; rotate by adding the new one, switching the client, removing the old). `GOOGLE_CALENDAR_ADMIN_API_KEY` is accepted only on `/manage/*` and never opens booking tools. Without it anyone who knew a calendar ID (a primary calendar's ID is the owner's email) could book through the public endpoint.
 - The service account key lives in the `unibot-<env>-secrets` bundle as `GOOGLE_CALENDAR_SA_KEY` (Base64 JSON). Rotate: create a new key for the service account, upload, delete the old key.
+- The management API key lives in the `unibot-<env>-secrets` bundle as `GOOGLE_CALENDAR_ADMIN_API_KEY` (required for `/manage/*`).
+
+## Management API
+
+REST endpoints under `/manage/*` let operators and the admin backend provision and inspect calendars without `gcloud`. Every request must send `X-Api-Key` equal to `GOOGLE_CALENDAR_ADMIN_API_KEY` (tenant booking keys return `401`; if no admin key is configured, returns `503`).
+
+- `GET /manage/info` — returns `{"service_account": "<email>"}`.
+- `POST /manage/calendars` — body `{"name", "timezone", "share_with": [email, ...]}` (at most 5 emails). Creates a secondary calendar (`description` starts with `Managed by Unibot`), shares each email as `owner` with `sendNotifications=true` (retrying as `writer` if Google refuses `owner`), creates the default Mon-Fri 10:00-18:00 `Bookable hours` event, and returns `201` with `calendar_id`, `open_url`, `shared`, and `checks`.
+- `GET /manage/calendars/{calendar_id}?timezone=` — inspects the calendar and runs `check_setup` without creating hours. Returns `200` even when not found or not shared (`role: null`, `access: null`, fix instructions in `checks`). `access` is populated only when the service account owns the calendar.
+- `POST /manage/calendars/{calendar_id}/access` — body `{"email", "role": "writer"|"owner"}`. Adds access and returns `{"access": [...]}` (`409 not_managed` unless owned by the service account).
+- `DELETE /manage/calendars/{calendar_id}/access/{email}` — removes an ACL entry and returns `{"access": [...]}` (`409 protected` for the service account or the calendar's own row; `409 not_managed` unless owned).
+- `DELETE /manage/calendars/{calendar_id}` — returns `204` only when the service account owns the calendar and its description starts with `Managed by Unibot` (else `409`).
 
 ## Tests
 
