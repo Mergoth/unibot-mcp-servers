@@ -20,6 +20,9 @@ def mock_env(monkeypatch):
     monkeypatch.setenv("CONTACT_TO_EMAIL", "consult@optigenia.cc")
     monkeypatch.setenv("CONTACT_FROM_EMAIL", "no-reply@optigenia.cc")
     monkeypatch.setattr(main, "_bundle_cache", None)
+    monkeypatch.setenv("SAVE_LEAD_MCP_API_KEYS", "good-key")
+    monkeypatch.setattr(main, "_sent", main.deque())
+    monkeypatch.setattr(main, "RATE_LIMIT", 100)
 
 @pytest.mark.asyncio
 async def test_list_tools():
@@ -257,3 +260,112 @@ async def test_length_limits_and_markup_in_contact_rejected():
         bad = await main.handle_call_tool("save_lead", {"contact": "<script>alert(1)</script>@x.co"})
     assert json.loads(bad[0].text)["status"] == "needs_contact"
     assert "lead" not in sent
+
+
+# --- Access control (shared key, same mechanism as the booking service) ---
+from starlette.testclient import TestClient
+
+INIT = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+
+def _app():
+    """A fresh ASGI app per test (a session manager can only run once)."""
+    return main.MCPServerASGIApp(main.StreamableHTTPSessionManager(app=main.server, stateless=True))
+
+
+def _post(client, key=None):
+    headers = dict(MCP_HEADERS)
+    if key is not None:
+        headers["X-Api-Key"] = key
+    return client.post("/mcp", json=INIT, headers=headers)
+
+
+def test_no_key_is_refused():
+    with TestClient(_app()) as client:
+        r = _post(client)
+    assert r.status_code == 401
+    assert r.json()["error"] == "unauthorized"
+
+
+def test_wrong_key_is_refused():
+    with TestClient(_app()) as client:
+        assert _post(client, "bad-key").status_code == 401
+        assert _post(client, "").status_code == 401
+
+
+def test_right_key_is_served():
+    with TestClient(_app()) as client:
+        r = _post(client, "good-key")
+    assert r.status_code == 200
+    assert "serverInfo" in r.text
+
+
+def test_tenant_key_from_bundle_is_served(monkeypatch):
+    monkeypatch.delenv("SAVE_LEAD_MCP_API_KEYS")
+    monkeypatch.setattr(main, "_bundle_cache", {"OPTIGENIA_SAVE_LEAD_MCP_API_KEY": "tenant-key", "RESEND_API_KEY": "x"})
+    monkeypatch.setattr(main, "_bundle_at", main.time.time())
+    with TestClient(_app()) as client:
+        assert _post(client, "tenant-key").status_code == 200
+        assert _post(client, "RESEND").status_code == 401
+
+
+def test_health_check_stays_open():
+    with TestClient(_app()) as client:
+        assert client.get("/sse").status_code == 200
+
+
+def test_service_will_not_start_without_a_key(monkeypatch):
+    monkeypatch.delenv("SAVE_LEAD_MCP_API_KEYS")
+    with pytest.raises(RuntimeError, match="No API key"):
+        with TestClient(_app()):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_serve_time_refusal_when_key_missing(monkeypatch):
+    monkeypatch.delenv("SAVE_LEAD_MCP_API_KEYS")
+    assert await main.check_api_key({"x-api-key": "anything"}) == 503
+    assert await main.check_api_key({}) == 503
+
+
+def test_key_compare_is_constant_time():
+    with patch("main.hmac.compare_digest", wraps=main.hmac.compare_digest) as cmp:
+        assert main._const_eq("a", "a") and not main._const_eq("a", "b")
+    assert cmp.call_count == 2
+
+
+# --- Rate limit ---
+@pytest.mark.asyncio
+@patch("main.send_lead_email", new_callable=AsyncMock)
+async def test_over_the_limit_is_refused_and_sends_nothing(mock_send, monkeypatch):
+    monkeypatch.setattr(main, "RATE_LIMIT", 3)
+    mock_send.return_value = True
+    statuses = []
+    for _ in range(5):
+        res = await main.handle_call_tool("save_lead", {"contact": "test@example.com"})
+        statuses.append(json.loads(res[0].text)["status"])
+    assert statuses == ["ok", "ok", "ok", "rate_limited", "rate_limited"]
+    assert mock_send.call_count == 3
+
+
+@pytest.mark.asyncio
+@patch("main.send_lead_email", new_callable=AsyncMock)
+async def test_invalid_contacts_do_not_use_the_limit(mock_send):
+    for _ in range(10):
+        await main.handle_call_tool("save_lead", {"contact": "nope"})
+    res = await main.handle_call_tool("save_lead", {"contact": "test@example.com"})
+    assert json.loads(res[0].text)["status"] == "ok"
+
+
+@pytest.mark.asyncio
+@patch("main.send_lead_email", new_callable=AsyncMock)
+async def test_limit_frees_up_after_the_window(mock_send, monkeypatch):
+    monkeypatch.setattr(main, "RATE_LIMIT", 3)
+    monkeypatch.setattr(main, "RATE_WINDOW_SECONDS", 0.05)
+    for _ in range(3):
+        await main.handle_call_tool("save_lead", {"contact": "test@example.com"})
+    assert json.loads((await main.handle_call_tool("save_lead", {"contact": "test@example.com"}))[0].text)["status"] == "rate_limited"
+    main.time.sleep(0.06)
+    assert json.loads((await main.handle_call_tool("save_lead", {"contact": "test@example.com"}))[0].text)["status"] == "ok"

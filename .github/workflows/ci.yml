@@ -170,7 +170,6 @@ jobs:
         run: poetry install --no-interaction
 
       - name: Auth to GCP (smoke test reads its keys from the TEST secrets bundle)
-        if: matrix.service == 'google-calendar'
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GOOGLE_SERVICE_ACCOUNT }}
@@ -179,7 +178,7 @@ jobs:
         env:
           MCP_SERVER_URL: ${{ matrix.service == 'google-calendar' && format('{0}/mcp', needs.build-deploy-test.outputs.google-calendar-url) || format('{0}/sse', needs.build-deploy-test.outputs.save-lead-url) }}
           SA_KEY_B64: ${{ secrets.SA_KEY_B64 }}
-          SMOKE_BUNDLE: ${{ matrix.service == 'google-calendar' && 'unibot-test-secrets' || '' }}
+          SMOKE_BUNDLE: unibot-test-secrets
           SMOKE_CALENDAR_ID: ${{ vars.SMOKE_CALENDAR_ID }}
           CLOUDSDK_CORE_PROJECT: ${{ vars.GCP_PROJECT }}
         run: poetry run pytest ${{ matrix.test_file }} -v
