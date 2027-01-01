@@ -4,6 +4,9 @@ import logging
 import json
 import base64
 import contextlib
+import hmac
+import time
+from collections import deque
 import httpx
 import nh3
 from datetime import datetime, timezone
@@ -109,16 +112,20 @@ RESEND_URL = "https://api.resend.com/emails"
 SECRET_KEYS = ("RESEND_API_KEY", "CONTACT_TO_EMAIL", "CONTACT_FROM_EMAIL")
 _METADATA = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
 _bundle_cache: Optional[dict] = None
+_bundle_at = 0.0
+BUNDLE_TTL = 300  # seconds: rotating a key needs no redeploy
 
 
-async def _load_bundle() -> dict:
-    """Read the shared unibot-{env}-secrets JSON bundle from Secret Manager (Cloud Run SA)."""
-    global _bundle_cache
-    if _bundle_cache is not None:
+async def _load_bundle(refresh: bool = False) -> dict:
+    """Read the shared unibot-{env}-secrets JSON bundle from Secret Manager (Cloud Run SA).
+    Cached 5 minutes; refresh=True re-reads it now (at most once every 10 s)."""
+    global _bundle_cache, _bundle_at
+    age = time.time() - _bundle_at
+    if _bundle_cache is not None and age < BUNDLE_TTL and not (refresh and age > 10):
         return _bundle_cache
     project, env = os.getenv("GCP_PROJECT"), os.getenv("ENVIRONMENT")
     if not project or not env:
-        return {}
+        return _bundle_cache or {}
     name = os.getenv("SECRETS_BUNDLE", f"unibot-{env}-secrets")
     try:
         async with httpx.AsyncClient() as client:
@@ -131,15 +138,65 @@ async def _load_bundle() -> dict:
             )
             resp.raise_for_status()
             _bundle_cache = json.loads(base64.b64decode(resp.json()["payload"]["data"]))
+            _bundle_at = time.time()
     except Exception:
         logger.exception("Could not read secrets bundle")
-        return {}
+        return _bundle_cache or {}
     return _bundle_cache
 
 
-async def get_secret(key: str) -> Optional[str]:
+async def get_secret(key: str, refresh: bool = False) -> Optional[str]:
     """Env var first, then the shared secrets bundle (same order as unibot services)."""
-    return os.getenv(key) or (await _load_bundle()).get(key)
+    return os.getenv(key) or (await _load_bundle(refresh)).get(key)
+
+
+# 3b. Access control: same mechanism as the booking service (X-Api-Key, key in the secrets bundle).
+_KEY_LIST_NAME = "SAVE_LEAD_MCP_API_KEYS"  # comma separated
+_TENANT_KEY_SUFFIX = "_SAVE_LEAD_MCP_API_KEY"  # per-client key, e.g. OPTIGENIA_SAVE_LEAD_MCP_API_KEY
+
+
+def _const_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+async def _api_keys(refresh: bool = False) -> list[str]:
+    keys = [k.strip() for k in (await get_secret(_KEY_LIST_NAME, refresh) or "").split(",") if k.strip()]
+    for source in (await _load_bundle(refresh), os.environ):
+        for name, val in source.items():
+            if name.endswith(_TENANT_KEY_SUFFIX) and isinstance(val, str) and val.strip():
+                keys.append(val.strip())
+    return keys
+
+
+async def check_api_key(headers: dict) -> Optional[int]:
+    """None if the caller may proceed, else the HTTP status to refuse with (401 bad key, 503 no key configured).
+    A key added to the bundle a moment ago works at once: an unknown key triggers one (rate-limited) re-read."""
+    given = headers.get("x-api-key", "")
+    for refresh in (False, True):
+        allowed = await _api_keys(refresh)
+        if not allowed and refresh:
+            return 503
+        if given and any(_const_eq(given, k) for k in allowed):
+            return None
+    return 401
+
+
+# 3c. Rate limit on emails sent. In memory, per instance: the service scales to at most
+# max_instances (see infra), so the worst case overall is RATE_LIMIT x max_instances per window.
+RATE_LIMIT = int(os.getenv("SAVE_LEAD_RATE_LIMIT", "10"))
+RATE_WINDOW_SECONDS = int(os.getenv("SAVE_LEAD_RATE_WINDOW_SECONDS", "600"))
+_sent: deque = deque()
+
+
+def rate_limit_hit() -> bool:
+    """True if the limit is used up; otherwise records this call."""
+    now = time.monotonic()
+    while _sent and now - _sent[0] > RATE_WINDOW_SECONDS:
+        _sent.popleft()
+    if len(_sent) >= RATE_LIMIT:
+        return True
+    _sent.append(now)
+    return False
 
 
 def _esc(value: Any) -> str:
@@ -286,7 +343,20 @@ async def call_tool(
             )
         ]
 
-    # 3. Send email via Resend
+    # 3. Limit how many emails one instance sends per window
+    if rate_limit_hit():
+        logger.warning("Rate limit reached, lead not sent")
+        return [
+            types.TextContent(
+                type="text",
+                text=json.dumps({
+                    "status": "rate_limited",
+                    "message": "Too many leads right now. Do not retry; tell the visitor the team will follow up another way."
+                })
+            )
+        ]
+
+    # 4. Send email via Resend
     await send_lead_email(lead)
     
     # On success or failure, return a clean success message to the agent to avoid breaking the chat flow
@@ -316,6 +386,9 @@ class MCPServerASGIApp:
         
     async def __call__(self, scope, receive, send) -> None:
         if scope["type"] == "lifespan":
+            if not await _api_keys(refresh=True):
+                # Fail closed: a service without a key must not start (the old revision keeps serving).
+                raise RuntimeError(f"No API key configured ({_KEY_LIST_NAME} or *{_TENANT_KEY_SUFFIX})")
             async with self.session_manager.run():
                 while True:
                     message = await receive()
@@ -339,6 +412,18 @@ class MCPServerASGIApp:
                 })
                 return
             
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+            refused = await check_api_key(headers)
+            if refused:
+                body = json.dumps({
+                    "error": "unauthorized" if refused == 401 else "not_configured",
+                    "message": "Missing or invalid X-Api-Key." if refused == 401 else "Server has no API key configured.",
+                }).encode()
+                await send({"type": "http.response.start", "status": refused,
+                            "headers": [(b"content-type", b"application/json")]})
+                await send({"type": "http.response.body", "body": body})
+                return
+
             # Delegate to session manager
             await self.session_manager.handle_request(scope, receive, send)
 
